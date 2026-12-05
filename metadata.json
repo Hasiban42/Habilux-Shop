@@ -1,0 +1,6 @@
+{
+  "name": "FunnelCraft Studio",
+  "description": "High-converting single-product landing page builder with selectable themes, live inventory, order management, and Telegram bot notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

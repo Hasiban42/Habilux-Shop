@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: "Plus Jakarta Sans", "Noto Sans Bengali", "Hind Siliguri", system-ui, -apple-system, sans-serif;
+  }
+
+  .font-display-serif {
+    font-family: "Playfair Display", "Noto Sans Bengali", "Hind Siliguri", Georgia, serif;
+  }
+
+  .font-bengali {
+    font-family: "Noto Sans Bengali", "Plus Jakarta Sans", system-ui, sans-serif;
+  }
+
+  .font-mono-tabular {
+    font-family: "JetBrains Mono", "Noto Sans Bengali", monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes cta-sheen {
+  0% {
+    transform: translateX(-100%);
+  }
+  58%,
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes offer-btn-invite {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  18% {
+    transform: scale(1.045);
+  }
+  32% {
+    transform: scale(0.99);
+  }
+  46% {
+    transform: scale(1.03);
+  }
+  62% {
+    transform: scale(1);
+  }
+}
+
+@keyframes offer-btn-halo {
+  0% {
+    transform: scale(0.98);
+    opacity: 0.5;
+  }
+  70%,
+  100% {
+    transform: scale(1.12, 1.24);
+    opacity: 0;
+  }
+}
+
+@keyframes badge-glint-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.05);
+  }
+}
+
+.animate-cta-sheen {
+  animation: cta-sheen 2.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-offer-invite {
+  animation: offer-btn-invite 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-offer-halo {
+  animation: offer-btn-halo 2.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-badge-pulse {
+  animation: badge-glint-pulse 2.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-cta-sheen,
+  .animate-offer-invite,
+  .animate-offer-halo,
+  .animate-badge-pulse {
+    animation: none;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+}

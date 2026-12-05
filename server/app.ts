@@ -1,0 +1,2441 @@
+import crypto from 'crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import {
+  buildPortableDatabaseExport,
+  clearAdminAccessVault,
+  createInitialState,
+  dispatchTelegramNotification,
+  formatTelegramMessage,
+  getDatabaseSummary,
+  getPageUndoCounts,
+  hashPassword,
+  isServerlessRuntime,
+  loadDb,
+  loadSessions,
+  mutateDb,
+  pushPageRevisionSnapshot,
+  sanitizePluginsForAdmin,
+  sanitizePluginsForPublic,
+  saveDb,
+  saveSessions,
+  type StoredAdminSession,
+  type StoredAdminUser,
+  type StoredTrashItem,
+  verifyPassword,
+} from './store';
+import {
+  getDefaultAvatarForReviewer,
+  inferGenderFromName,
+  UNIVERSAL_REVIEW_PRESETS,
+} from '../src/data/reviewPresets';
+import type {
+  AdminRole,
+  AdminUser,
+  BillingLanguage,
+  BrandDisplayMode,
+  ButtonAnimationType,
+  HeadlineHighlightStyle,
+  HighlightOffer,
+  HighlightOfferPlacement,
+  LandingPage,
+  LayoutVariant,
+  Order,
+  OrderBumpAddon,
+  OrderStatus,
+  PageReview,
+  PluginSettings,
+  ThemeId,
+  TrashItem,
+  TrashItemType,
+} from '../src/types';
+
+const BUNDLED_UPLOADS_DIR = path.resolve(process.cwd(), 'public', 'uploads');
+const UPLOADS_DIR = isServerlessRuntime()
+  ? path.join(os.tmpdir(), 'habilux-uploads')
+  : BUNDLED_UPLOADS_DIR;
+const SESSION_TTL_MS = 1000 * 60 * 60 * 12;
+
+type AdminSession = StoredAdminSession;
+
+const activeSessions = loadSessions();
+
+function ensureUploadsDir() {
+  if (!fs.existsSync(UPLOADS_DIR)) {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  }
+}
+
+function getSessionSigningSecret(): string {
+  const db = loadDb();
+  const seed =
+    process.env.SESSION_SECRET?.trim() ||
+    process.env.ADMIN_PASSCODE?.trim() ||
+    db.adminPasswordHash ||
+    'habilux-studio-default-session-secret';
+  return crypto.createHash('sha256').update(seed).digest('hex');
+}
+
+function signSessionToken(session: AdminSession): string {
+  const payload = Buffer.from(JSON.stringify(session), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningSecret())
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySignedSessionToken(token: string): AdminSession | null {
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const payloadPart = token.slice(0, dotIdx);
+  const sigPart = token.slice(dotIdx + 1);
+  if (!payloadPart || !sigPart) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSigningSecret())
+    .update(payloadPart)
+    .digest('base64url');
+
+  const a = Buffer.from(sigPart, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payloadPart, 'base64url').toString('utf8')
+    ) as AdminSession;
+    if (!parsed || typeof parsed.expiry !== 'number' || Date.now() > parsed.expiry) {
+      return null;
+    }
+    const db = loadDb();
+    if (parsed.userId) {
+      const member = (db.adminUsers || []).find((u) => u.id === parsed.userId);
+      if (!member || member.status !== 'active' || member.role !== parsed.role) {
+        return null;
+      }
+    } else if (parsed.role === 'owner') {
+      const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+      if (!envPasscode && !db.adminPasswordHash) {
+        return null;
+      }
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function createSessionToken(session: Omit<AdminSession, 'expiry'>): string {
+  const fullSession: AdminSession = {
+    ...session,
+    expiry: Date.now() + SESSION_TTL_MS,
+  };
+  const token = signSessionToken(fullSession);
+  activeSessions.set(token, fullSession);
+  saveSessions(activeSessions);
+  return token;
+}
+
+function getValidSession(token: string | undefined): AdminSession | null {
+  if (!token) return null;
+  const cached = activeSessions.get(token);
+  if (cached) {
+    if (Date.now() > cached.expiry) {
+      activeSessions.delete(token);
+      saveSessions(activeSessions);
+      return null;
+    }
+    return cached;
+  }
+  const verified = verifySignedSessionToken(token);
+  if (verified) {
+    activeSessions.set(token, verified);
+    return verified;
+  }
+  return null;
+}
+
+function revokeUserSessions(userId: string) {
+  let changed = false;
+  for (const [token, session] of activeSessions.entries()) {
+    if (session.userId === userId) {
+      activeSessions.delete(token);
+      changed = true;
+    }
+  }
+  if (changed) saveSessions(activeSessions);
+}
+
+function extractBearerToken(req: Request): string | undefined {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return undefined;
+  return header.slice(7).trim();
+}
+
+interface AuthenticatedRequest extends Request {
+  adminSession?: AdminSession;
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const session = getValidSession(extractBearerToken(req));
+  if (!session) {
+    res.status(401).json({ error: 'Unauthorized. Please sign in to the admin panel.' });
+    return;
+  }
+  req.adminSession = session;
+  next();
+}
+
+function requirePageEditor(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const role = req.adminSession?.role;
+  if (role !== 'owner' && role !== 'admin' && role !== 'co-admin') {
+    res.status(403).json({ error: 'Only Owner, Admin, or Co-Admin can modify landing pages.' });
+    return;
+  }
+  next();
+}
+
+function requireOwner(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (req.adminSession?.role !== 'owner') {
+    res.status(403).json({ error: 'Only the primary Store Owner can perform this action.' });
+    return;
+  }
+  next();
+}
+
+function toPublicAdminUser(user: StoredAdminUser): AdminUser {
+  const { passwordHash: _ignored, ...rest } = user;
+  return rest;
+}
+
+function canAccessTrashType(role: AdminRole, type: TrashItemType): boolean {
+  if (role === 'owner') return true;
+  if (role === 'admin' || role === 'co-admin') return type === 'order' || type === 'page';
+  return type === 'order';
+}
+
+function sanitizeTrashItemForClient(item: StoredTrashItem): TrashItem {
+  if (item.type === 'team-user') {
+    return {
+      ...item,
+      payload: toPublicAdminUser(item.payload as StoredAdminUser),
+    };
+  }
+  return item as TrashItem;
+}
+
+function pushToTrash(
+  db: ReturnType<typeof loadDb>,
+  item: StoredTrashItem
+): StoredTrashItem {
+  const list = Array.isArray(db.trash) ? db.trash : [];
+  db.trash = [item, ...list].slice(0, 100);
+  return item;
+}
+
+function sanitizeHexColor(raw: unknown, fallback: string): string {
+  const s = String(raw || '').trim();
+  return /^#[0-9a-fA-F]{6}$/.test(s) ? s : fallback;
+}
+
+function sanitizeOptionalHexColor(raw: unknown): string {
+  const s = String(raw || '').trim();
+  return /^#[0-9a-fA-F]{6}$/.test(s) ? s : '';
+}
+
+function sanitizeThemeId(raw: unknown, fallback: ThemeId = 'flame-funnel'): ThemeId {
+  const valid: ThemeId[] = [
+    'flame-funnel',
+    'emerald-trust',
+    'obsidian-luxury',
+    'cobalt-direct',
+    'crimson-flash',
+    'minimal-nordic',
+  ];
+  return valid.includes(raw as ThemeId) ? (raw as ThemeId) : fallback;
+}
+
+function sanitizeLayoutVariant(raw: unknown): LayoutVariant | undefined {
+  const valid: LayoutVariant[] = [
+    'classic-center',
+    'split-left',
+    'split-right',
+    'editorial-minimal',
+  ];
+  return valid.includes(raw as LayoutVariant) ? (raw as LayoutVariant) : undefined;
+}
+
+function sanitizeHighlightStyle(raw: unknown): HeadlineHighlightStyle {
+  const valid: HeadlineHighlightStyle[] = ['color', 'badge', 'underline', 'gradient'];
+  return valid.includes(raw as HeadlineHighlightStyle)
+    ? (raw as HeadlineHighlightStyle)
+    : 'color';
+}
+
+function sanitizeButtonAnimation(raw: unknown): ButtonAnimationType {
+  const valid: ButtonAnimationType[] = [
+    'sway',
+    'tap-press',
+    'heartbeat',
+    'ripple-ring',
+    'shimmer',
+    'pulse-glow',
+    'bounce',
+    'none',
+  ];
+  return valid.includes(raw as ButtonAnimationType)
+    ? (raw as ButtonAnimationType)
+    : 'sway';
+}
+
+function sanitizeGlowIntensity(raw: unknown): 'soft' | 'strong' | 'none' {
+  return raw === 'soft' || raw === 'none' || raw === 'strong' ? raw : 'strong';
+}
+
+function sanitizeBrandDisplayMode(raw: unknown): BrandDisplayMode {
+  return raw === 'watermark' || raw === 'minimal' || raw === 'hidden'
+    ? raw
+    : 'watermark';
+}
+
+function sanitizeBillingLanguage(raw: unknown): BillingLanguage {
+  return raw === 'bn' || raw === 'en' || raw === 'both' || raw === 'custom'
+    ? raw
+    : 'both';
+}
+
+function sanitizeConfirmButtonShape(
+  raw: unknown
+): 'rounded-rect' | 'soft-box' | 'pill' {
+  return raw === 'rounded-rect' || raw === 'soft-box' || raw === 'pill'
+    ? raw
+    : 'rounded-rect';
+}
+
+function sanitizeCountdownLanguage(raw: unknown): 'bn' | 'en' {
+  return raw === 'en' ? 'en' : 'bn';
+}
+
+function normalizePhone(raw: string): string {
+  const digits = raw.replace(/[^\d]/g, '');
+  if (digits.startsWith('880') && digits.length === 13) {
+    return `0${digits.slice(3)}`;
+  }
+  return digits;
+}
+
+function slugify(text: string): string {
+  const cleaned = text
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9\s-]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-');
+  return cleaned || `product-${Date.now().toString(36)}`;
+}
+
+function sanitizeImageUrl(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/')) return trimmed;
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
+    return trimmed.length <= 6 * 1024 * 1024 ? trimmed : '';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return trimmed;
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function sanitizeHighlightOfferPlacement(raw: unknown): HighlightOfferPlacement {
+  const valid: HighlightOfferPlacement[] = [
+    'above-order-summary',
+    'below-variants',
+    'before-confirm-btn',
+    'below-offer-box',
+  ];
+  return valid.includes(raw as HighlightOfferPlacement)
+    ? (raw as HighlightOfferPlacement)
+    : 'above-order-summary';
+}
+
+function getActiveHighlightOffersForPage(
+  db: ReturnType<typeof loadDb>,
+  pageId: string
+): HighlightOffer[] {
+  const offers = Array.isArray(db.highlightOffers) ? db.highlightOffers : [];
+  return offers.filter(
+    (offer) =>
+      Boolean(offer.enabled) &&
+      (offer.targetMode === 'all' ||
+        (Array.isArray(offer.targetPageIds) &&
+          offer.targetPageIds.includes(pageId)))
+  );
+}
+
+function buildSanitizedHighlightOffer(
+  input: Partial<HighlightOffer>,
+  existing?: HighlightOffer
+): { ok: true; offer: HighlightOffer } | { ok: false; error: string } {
+  const title = String(input.title ?? existing?.title ?? '').trim();
+  if (title.length < 2) {
+    return { ok: false, error: 'হাইলাইট অফার প্রোডাক্টের নাম লিখুন।' };
+  }
+  const regularPrice = Math.max(
+    0,
+    Math.round(Number(input.regularPrice ?? existing?.regularPrice ?? 0) || 0)
+  );
+  const offerPrice = Math.max(
+    0,
+    Math.round(Number(input.offerPrice ?? existing?.offerPrice ?? 0) || 0)
+  );
+  if (offerPrice <= 0) {
+    return { ok: false, error: 'সঠিক অফার মূল্য দিন।' };
+  }
+  const now = new Date().toISOString();
+  const targetMode =
+    (input.targetMode ?? existing?.targetMode) === 'selected' ? 'selected' : 'all';
+  const rawTargetIds = Array.isArray(input.targetPageIds)
+    ? input.targetPageIds
+    : existing?.targetPageIds || [];
+  const targetPageIds = Array.from(
+    new Set(rawTargetIds.map((id) => String(id).trim()).filter(Boolean))
+  );
+
+  return {
+    ok: true,
+    offer: {
+      id: existing?.id || `offer-${crypto.randomBytes(4).toString('hex')}`,
+      enabled: input.enabled ?? existing?.enabled ?? true,
+      badgeText:
+        String(
+          input.badgeText ?? existing?.badgeText ?? '🎁 বিশেষ অফার · শুধু এই অর্ডারে'
+        ).trim() || '🎁 বিশেষ অফার · শুধু এই অর্ডারে',
+      title: title.slice(0, 140),
+      image:
+        sanitizeImageUrl(String(input.image ?? existing?.image ?? '')) ||
+        '/src/assets/images/anchor_clock_black_1795409090018.jpg',
+      regularPrice: Math.max(regularPrice, offerPrice),
+      offerPrice,
+      promptText:
+        String(
+          input.promptText ?? existing?.promptText ?? 'এর সাথে এটিও নেবেন?'
+        ).trim() || 'এর সাথে এটিও নেবেন?',
+      buttonText:
+        String(
+          input.buttonText ?? existing?.buttonText ?? 'হ্যাঁ, এটিও নেব'
+        ).trim() || 'হ্যাঁ, এটিও নেব',
+      selectedButtonText:
+        String(
+          input.selectedButtonText ??
+            existing?.selectedButtonText ??
+            'যোগ করা হয়েছে'
+        ).trim() || 'যোগ করা হয়েছে',
+      confirmationNote: String(
+        input.confirmationNote ?? existing?.confirmationNote ?? ''
+      )
+        .trim()
+        .slice(0, 260),
+      placement: sanitizeHighlightOfferPlacement(
+        input.placement ?? existing?.placement
+      ),
+      targetMode,
+      targetPageIds,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    },
+  };
+}
+
+function sanitizeReviewsList(
+  reviews: unknown,
+  fallbackToDefaults = false
+): PageReview[] {
+  const source =
+    Array.isArray(reviews) && reviews.length > 0
+      ? reviews
+      : fallbackToDefaults
+        ? UNIVERSAL_REVIEW_PRESETS.slice(0, 4)
+        : [];
+
+  return source
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((rev, idx) => {
+      const name = String(rev.name || 'সম্মানিত ক্রেতা').trim();
+      const gender =
+        rev.gender === 'female' || rev.gender === 'male'
+          ? rev.gender
+          : inferGenderFromName(name);
+      const rawAvatar = typeof rev.avatarUrl === 'string' ? sanitizeImageUrl(rev.avatarUrl) : '';
+      return {
+        name,
+        location: String(rev.location || 'বাংলাদেশ').trim(),
+        rating: Math.min(5, Math.max(1, Math.round(Number(rev.rating) || 5))),
+        comment: String(rev.comment || '').trim(),
+        gender,
+        avatarUrl: rawAvatar || getDefaultAvatarForReviewer(name, idx, gender),
+      };
+    });
+}
+
+export function createApp() {
+  ensureUploadsDir();
+  const app = express();
+
+  // Normalize Netlify Functions base prefix so /api/* and /uploads/* always route consistently
+  app.use((req, _res, next) => {
+    const fnPrefix = '/.netlify/functions/api';
+    if (req.url.startsWith(fnPrefix)) {
+      const rest = req.url.slice(fnPrefix.length) || '/';
+      req.url =
+        rest.startsWith('/api/') ||
+        rest === '/api' ||
+        rest.startsWith('/api?') ||
+        rest.startsWith('/uploads/')
+          ? rest
+          : `/api${rest.startsWith('/') ? rest : `/${rest}`}`;
+    }
+    next();
+  });
+
+  app.use(express.json({ limit: '25mb' }));
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    next();
+  });
+
+  app.use('/uploads', express.static(UPLOADS_DIR));
+  if (BUNDLED_UPLOADS_DIR !== UPLOADS_DIR && fs.existsSync(BUNDLED_UPLOADS_DIR)) {
+    app.use('/uploads', express.static(BUNDLED_UPLOADS_DIR));
+  }
+
+  // Public: Default Landing Page
+  app.get('/api/public/landing', (_req, res) => {
+    const result = mutateDb((db) => {
+      const activePages = db.pages.filter((p) => p.status === 'active');
+      const page =
+        activePages.find((p) => p.isDefault) || activePages[0] || db.pages[0] || null;
+      if (!page) return null;
+      page.viewsCount = (page.viewsCount || 0) + 1;
+      return {
+        page,
+        plugins: sanitizePluginsForPublic(db.plugins),
+        highlightOffers: getActiveHighlightOffersForPage(db, page.id),
+      };
+    });
+    if (!result) {
+      res.status(404).json({ error: 'No landing page available.' });
+      return;
+    }
+    res.json(result);
+  });
+
+  // Public: Specific Landing Page by Slug
+  app.get('/api/public/landing/:slug', (req, res) => {
+    const slug = String(req.params.slug || '').trim().toLowerCase();
+    const result = mutateDb((db) => {
+      const page = db.pages.find(
+        (p) => p.slug.toLowerCase() === slug && p.status === 'active'
+      );
+      if (!page) return null;
+      page.viewsCount = (page.viewsCount || 0) + 1;
+      return {
+        page,
+        plugins: sanitizePluginsForPublic(db.plugins),
+        highlightOffers: getActiveHighlightOffersForPage(db, page.id),
+      };
+    });
+    if (!result) {
+      res.status(404).json({ error: 'Landing page not found or inactive.' });
+      return;
+    }
+    res.json(result);
+  });
+
+  // Public: Submit Customer Order
+  app.post('/api/orders', async (req, res) => {
+    const db = loadDb();
+    const body = req.body as Record<string, unknown>;
+
+    const pageId = String(body.pageId || '').trim();
+    const customerName = String(body.customerName || '').trim();
+    const rawPhone = String(body.customerPhone || '').trim();
+    const streetAddress = String(body.streetAddress || '').trim();
+    const countryRegion = String(body.countryRegion || 'Bangladesh').trim();
+    const variantId = String(body.variantId || '').trim();
+    const quantity = Number(body.quantity || 1);
+    const shippingZone = body.shippingZone === 'outside' ? 'outside' : 'inside';
+    const paymentMethod = body.paymentMethod === 'bkash' ? 'bkash' : 'cod';
+    const bkashTrxId = String(body.bkashTrxId || '').trim().slice(0, 64);
+
+    if (!customerName || customerName.length < 2) {
+      res.status(400).json({ error: 'অনুগ্রহ করে আপনার সঠিক নাম লিখুন।' });
+      return;
+    }
+    const normalizedPhone = normalizePhone(rawPhone);
+    if (!normalizedPhone || normalizedPhone.length < 8) {
+      res.status(400).json({ error: 'অনুগ্রহ করে সঠিক মোবাইল নাম্বার দিন।' });
+      return;
+    }
+    if (
+      db.plugins.bdPhoneValidator.enabled &&
+      db.plugins.bdPhoneValidator.strictElevenDigits &&
+      !/^01[3-9]\d{8}$/.test(normalizedPhone)
+    ) {
+      res.status(400).json({
+        error: 'অনুগ্রহ করে ১১ ডিজিটের সঠিক বাংলাদেশি মোবাইল নাম্বার দিন (যেমন: 017XXXXXXXX)।',
+      });
+      return;
+    }
+    if (!streetAddress || streetAddress.length < 4) {
+      res.status(400).json({ error: 'অনুগ্রহ করে আপনার সম্পূর্ণ ঠিকানা লিখুন।' });
+      return;
+    }
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
+      res.status(400).json({ error: 'পরিমাণ ১ থেকে ২০ এর মধ্যে হতে হবে।' });
+      return;
+    }
+
+    const page = db.pages.find((p) => p.id === pageId && p.status === 'active');
+    if (!page) {
+      res.status(404).json({ error: 'পণ্য বা ল্যান্ডিং পেজটি পাওয়া যায়নি।' });
+      return;
+    }
+
+    // Duplicate & Fraud Order Guard check
+    if (db.plugins.duplicateGuard.enabled) {
+      const isBlocked = db.plugins.duplicateGuard.blockedPhones
+        .map(normalizePhone)
+        .includes(normalizedPhone);
+
+      const cooldownMs =
+        Math.max(1, db.plugins.duplicateGuard.cooldownHours || 24) * 3600 * 1000;
+      const nowMs = Date.now();
+      const activeStatuses: OrderStatus[] = ['pending', 'confirmed', 'processing', 'shipped'];
+
+      const matchingOrder = db.orders.find((o) => {
+        if (normalizePhone(o.customerPhone) !== normalizedPhone) return false;
+        if (
+          db.plugins.duplicateGuard.blockActiveStatuses &&
+          activeStatuses.includes(o.status)
+        ) {
+          return true;
+        }
+        const ageMs = nowMs - new Date(o.createdAt).getTime();
+        return ageMs < cooldownMs && o.status !== 'cancelled';
+      });
+
+      if (isBlocked || matchingOrder) {
+        const prevOrderSummary = matchingOrder
+          ? {
+              id: matchingOrder.id,
+              variantName: matchingOrder.variantName,
+              quantity: matchingOrder.quantity,
+              unitOfferPrice: matchingOrder.unitOfferPrice,
+              grandTotal: matchingOrder.grandTotal,
+              status: matchingOrder.status,
+              createdAt: matchingOrder.createdAt,
+            }
+          : null;
+
+        res.status(409).json({
+          code: 'DUPLICATE_ACTIVE_ORDER',
+          title: db.plugins.duplicateGuard.modalTitle,
+          message: db.plugins.duplicateGuard.modalMessage,
+          callPhone: page.brandPhone,
+          whatsappNumber: page.whatsappNumber,
+          cooldownHours: db.plugins.duplicateGuard.cooldownHours || 24,
+          previousOrder: prevOrderSummary,
+        });
+        return;
+      }
+    }
+
+    const variant = page.variants.find((v) => v.id === variantId);
+    if (!variant) {
+      res.status(400).json({ error: 'অনুগ্রহ করে সঠিক পণ্যের ভ্যারিয়েন্ট সিলেক্ট করুন।' });
+      return;
+    }
+    if (variant.stock < quantity) {
+      res.status(400).json({
+        error:
+          variant.stock <= 0
+            ? 'দুঃখিত, এই পণ্যটি বর্তমানে স্টক আউট রয়েছে।'
+            : `দুঃখিত, স্টকে মাত্র ${variant.stock}টি পণ্য অবশিষ্ট আছে।`,
+      });
+      return;
+    }
+
+    // Server-side authoritative pricing (main product + accepted Highlight Offers)
+    const rawOfferIds = Array.isArray(body.selectedOfferIds)
+      ? Array.from(
+          new Set(
+            body.selectedOfferIds
+              .filter((id): id is string => typeof id === 'string')
+              .map((id) => id.trim())
+              .filter(Boolean)
+          )
+        )
+      : [];
+    const allowedOffers = getActiveHighlightOffersForPage(db, page.id);
+    const addonItems: OrderBumpAddon[] = rawOfferIds
+      .map((offerId) => allowedOffers.find((o) => o.id === offerId))
+      .filter((o): o is HighlightOffer => Boolean(o))
+      .map((offer) => {
+        const reg = Math.max(offer.regularPrice, offer.offerPrice);
+        const off = Math.max(0, offer.offerPrice);
+        return {
+          id: offer.id,
+          title: offer.title,
+          image: offer.image,
+          regularPrice: reg,
+          offerPrice: off,
+          discount: Math.max(0, reg - off),
+          quantity: 1,
+        };
+      });
+
+    const unitRegularPrice = variant.regularPrice;
+    const unitOfferPrice = variant.offerPrice;
+    const mainOfferSubtotal = unitOfferPrice * quantity;
+    const mainDiscountTotal = Math.max(0, (unitRegularPrice - unitOfferPrice) * quantity);
+    const addonOfferTotal = addonItems.reduce(
+      (sum, item) => sum + item.offerPrice * item.quantity,
+      0
+    );
+    const addonDiscountTotal = addonItems.reduce(
+      (sum, item) => sum + item.discount * item.quantity,
+      0
+    );
+
+    const subtotalOffer = mainOfferSubtotal + addonOfferTotal;
+    const discountTotal = mainDiscountTotal + addonDiscountTotal;
+
+    let shippingFee =
+      shippingZone === 'outside' ? page.shippingOutsideFee : page.shippingInsideFee;
+    const shippingLabel =
+      shippingZone === 'outside'
+        ? page.shippingOutsideLabel
+        : page.shippingInsideLabel;
+    if (
+      page.freeShippingThreshold > 0 &&
+      subtotalOffer >= page.freeShippingThreshold
+    ) {
+      shippingFee = 0;
+    }
+    const grandTotal = subtotalOffer + shippingFee;
+
+    // Decrement variant stock
+    variant.stock -= quantity;
+    page.updatedAt = new Date().toISOString();
+
+    const trashedOrderIds = (db.trash || [])
+      .filter((t) => t.type === 'order')
+      .map((t) => String((t.payload as Order)?.id || ''));
+    const allKnownOrderIds = [
+      ...db.orders.map((o) => o.id),
+      ...trashedOrderIds,
+    ];
+    let maxSeq = 1000;
+    for (const oid of allKnownOrderIds) {
+      const m = /^ORD-(\d+)/.exec(oid);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+      }
+    }
+    const nextSeq = maxSeq + 1;
+    const newOrder: Order = {
+      id: `ORD-${nextSeq}`,
+      pageId: page.id,
+      pageSlug: page.slug,
+      brandName: page.brandName,
+      customerName,
+      customerPhone: normalizedPhone,
+      streetAddress,
+      countryRegion,
+      variantId: variant.id,
+      variantName: variant.name,
+      variantImage: variant.image,
+      quantity,
+      unitRegularPrice,
+      unitOfferPrice,
+      addonItems: addonItems.length > 0 ? addonItems : undefined,
+      shippingZone,
+      shippingLabel,
+      shippingFee,
+      discountTotal,
+      grandTotal,
+      paymentMethod,
+      bkashTrxId: paymentMethod === 'bkash' ? bkashTrxId : undefined,
+      status: 'pending',
+      adminNote: '',
+      telegramStatus: 'disabled',
+      createdAt: new Date().toISOString(),
+    };
+
+    const shouldNotifyTg = Boolean(
+      db.plugins.telegram.enabled ||
+        (process.env.TELEGRAM_BOT_TOKEN?.trim() &&
+          (db.plugins.telegram.chatId?.trim() || process.env.TELEGRAM_CHAT_ID?.trim()))
+    );
+    const pluginsSnapshot = db.plugins;
+    const variantSku = variant.sku;
+    const remainingStock = variant.stock;
+
+    // Commit order & stock immediately BEFORE async Telegram request so concurrent edits are never overwritten
+    db.orders.unshift(newOrder);
+    saveDb(db);
+
+    if (shouldNotifyTg) {
+      const msgText = formatTelegramMessage(
+        pluginsSnapshot.telegram.customTemplate,
+        newOrder,
+        { sku: variantSku, remainingStock }
+      );
+      const tgResult = await dispatchTelegramNotification(pluginsSnapshot, msgText);
+      newOrder.telegramStatus = tgResult.ok ? 'sent' : 'failed';
+      newOrder.telegramError = tgResult.ok ? undefined : tgResult.error;
+      mutateDb((freshDb) => {
+        const savedOrder = freshDb.orders.find((o) => o.id === newOrder.id);
+        if (savedOrder) {
+          savedOrder.telegramStatus = newOrder.telegramStatus;
+          savedOrder.telegramError = newOrder.telegramError;
+        }
+      });
+    }
+
+    res.status(201).json({ order: newOrder, updatedVariantStock: remainingStock });
+  });
+
+  // Admin Auth: Status
+  app.get('/api/admin/status', (req, res) => {
+    const db = loadDb();
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+    const configured = Boolean(envPasscode || db.adminPasswordHash);
+    const session = getValidSession(extractBearerToken(req));
+    res.json({
+      configured,
+      envPasscodeActive: Boolean(envPasscode),
+      authenticated: Boolean(session),
+      role: session?.role || null,
+      userName: session?.userName || null,
+    });
+  });
+
+  // Admin Auth: One-time first-run password claim
+  app.post('/api/admin/setup', (req, res) => {
+    const db = loadDb();
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+    if (envPasscode || db.adminPasswordHash) {
+      res.status(403).json({
+        error: 'Admin password is already configured. Please log in instead.',
+      });
+      return;
+    }
+    const password = String(req.body?.password || '');
+    if (password.length < 6) {
+      res.status(400).json({
+        error: 'Password must be at least 6 characters long.',
+      });
+      return;
+    }
+    db.adminPasswordHash = hashPassword(password);
+    saveDb(db);
+    const token = createSessionToken({ role: 'owner', userName: 'Store Owner' });
+    res.json({ token, role: 'owner', userName: 'Store Owner' });
+  });
+
+  // Admin Auth: Login (supports Owner password OR Team Member email + password)
+  app.post('/api/admin/login', (req, res) => {
+    const db = loadDb();
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+    const emailInput = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!password) {
+      res.status(400).json({ error: 'পাসওয়ার্ড দিন।' });
+      return;
+    }
+
+    // Team Member Login when email/username is provided
+    if (emailInput) {
+      const users = db.adminUsers || [];
+      const member = users.find((u) => u.email.toLowerCase() === emailInput);
+      if (!member || !verifyPassword(password, member.passwordHash)) {
+        res.status(401).json({ error: 'ইমেইল অথবা পাসওয়ার্ড সঠিক নয়।' });
+        return;
+      }
+      if (member.status === 'pending') {
+        res.status(403).json({
+          error: 'আপনার অ্যাডমিন অ্যাক্সেস রিকোয়েস্ট এখনো ওনার কর্তৃক অ্যাপ্রুভ হয়নি।',
+        });
+        return;
+      }
+      if (member.status === 'suspended') {
+        res.status(403).json({
+          error: 'আপনার অ্যাডমিন অ্যাক্সেস সাময়িকভাবে বন্ধ রাখা হয়েছে।',
+        });
+        return;
+      }
+      const token = createSessionToken({
+        role: member.role,
+        userId: member.id,
+        userName: member.name,
+        email: member.email,
+      });
+      res.json({ token, role: member.role, userName: member.name });
+      return;
+    }
+
+    // Primary Store Owner Login
+    let valid = false;
+    if (envPasscode) {
+      const a = Buffer.from(password, 'utf8');
+      const b = Buffer.from(envPasscode, 'utf8');
+      valid = a.length === b.length && crypto.timingSafeEqual(a, b);
+    } else if (db.adminPasswordHash) {
+      valid = verifyPassword(password, db.adminPasswordHash);
+    } else {
+      res.status(400).json({ error: 'Admin password is not configured yet.' });
+      return;
+    }
+
+    if (!valid) {
+      res.status(401).json({ error: 'পাসওয়ার্ড সঠিক নয়।' });
+      return;
+    }
+
+    const token = createSessionToken({ role: 'owner', userName: 'Store Owner' });
+    res.json({ token, role: 'owner', userName: 'Store Owner' });
+  });
+
+  // Public on /admin gate: Submit a Team Admin Access Request (requires Owner approval)
+  app.post('/api/admin/team/request', async (req, res) => {
+    const db = loadDb();
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+    if (!envPasscode && !db.adminPasswordHash) {
+      res.status(400).json({
+        error: 'প্রথমে মূল ওনারকে অ্যাডমিন পাসওয়ার্ড সেট করতে হবে।',
+      });
+      return;
+    }
+
+    const name = String(req.body?.name || '').trim();
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const note = String(req.body?.note || '').trim().slice(0, 200);
+
+    if (name.length < 2) {
+      res.status(400).json({ error: 'আপনার সঠিক নাম লিখুন।' });
+      return;
+    }
+    if (!email || email.length < 4 || /\s/.test(email)) {
+      res.status(400).json({ error: 'সঠিক জিমেইল বা ইউজারনেম লিখুন।' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ error: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+      return;
+    }
+
+    const outcome = mutateDb((freshDb) => {
+      const users = freshDb.adminUsers || [];
+      if (users.some((u) => u.email.toLowerCase() === email)) {
+        return {
+          ok: false as const,
+          errorStatus: 409 as const,
+          error: 'এই জিমেইল/ইউজারনেম দিয়ে আগেই একটি অ্যাক্সেস রিকোয়েস্ট বা অ্যাকাউন্ট রয়েছে।',
+        };
+      }
+      if (users.filter((u) => u.status === 'pending').length >= 25) {
+        return {
+          ok: false as const,
+          errorStatus: 429 as const,
+          error: 'অনেকগুলো পেন্ডিং রিকোয়েস্ট রয়েছে। ওনারকে পুরোনো রিকোয়েস্টগুলো যাচাই করতে বলুন।',
+        };
+      }
+      const newUser: StoredAdminUser = {
+        id: `adm-${crypto.randomBytes(4).toString('hex')}`,
+        name,
+        email,
+        role: 'co-admin',
+        status: 'pending',
+        note,
+        passwordHash: hashPassword(password),
+        createdAt: new Date().toISOString(),
+      };
+      freshDb.adminUsers = [newUser, ...users];
+      return { ok: true as const, plugins: freshDb.plugins };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.errorStatus).json({ error: outcome.error });
+      return;
+    }
+
+    if (outcome.plugins.telegram.enabled) {
+      await dispatchTelegramNotification(
+        outcome.plugins,
+        `🔐 *নতুন অ্যাডমিন অ্যাক্সেস রিকোয়েস্ট!*\n• নাম: ${name}\n• ইমেইল/আইডি: ${email}${note ? `\n• নোট: ${note}` : ''}\n\nঅ্যাডমিন প্যানেলের *Security & Access* ট্যাব থেকে Approve বা Reject করুন।`
+      );
+    }
+
+    res.status(201).json({
+      ok: true,
+      message:
+        'আপনার অ্যাডমিন অ্যাক্সেস রিকোয়েস্ট পাঠানো হয়েছে। মূল ওনার অ্যাপ্রুভ করলে আপনি আপনার ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করতে পারবেন।',
+    });
+  });
+
+  // Admin Auth: Logout
+  app.post('/api/admin/logout', (req, res) => {
+    const token = extractBearerToken(req);
+    if (token && activeSessions.delete(token)) {
+      saveSessions(activeSessions);
+    }
+    res.json({ ok: true });
+  });
+
+  // Admin Auth: Change Password (Owner only)
+  app.post('/api/admin/change-password', requireAdmin, requireOwner, (req, res) => {
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+    if (envPasscode) {
+      res.status(400).json({
+        error: 'Password is managed by ADMIN_PASSCODE environment secret.',
+      });
+      return;
+    }
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+    if (newPassword.length < 6) {
+      res.status(400).json({
+        error: 'New password must be at least 6 characters long.',
+      });
+      return;
+    }
+    const db = loadDb();
+    if (
+      db.adminPasswordHash &&
+      !verifyPassword(currentPassword, db.adminPasswordHash)
+    ) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    db.adminPasswordHash = hashPassword(newPassword);
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
+  // Owner-Only: Selective Admin Panel Reset & Separate Landing Page Reset
+  app.post('/api/admin/reset', requireAdmin, requireOwner, (req: AuthenticatedRequest, res) => {
+    const scope =
+      req.body?.scope === 'landing-pages'
+        ? 'landing-pages'
+        : req.body?.scope === 'admin-selective'
+          ? 'admin-selective'
+          : req.body?.mode === 'full-factory' || req.body?.mode === 'orders-analytics'
+            ? 'legacy'
+            : null;
+
+    if (!scope) {
+      res.status(400).json({ error: 'সঠিক রিসেট অপশন নির্বাচন করুন।' });
+      return;
+    }
+
+    const password = String(req.body?.password || '');
+    if (!password) {
+      res.status(400).json({ error: 'নিরাপত্তার জন্য ওনার পাসওয়ার্ড দিন।' });
+      return;
+    }
+
+    const db = loadDb();
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+    let valid = false;
+    if (envPasscode) {
+      const a = Buffer.from(password, 'utf8');
+      const b = Buffer.from(envPasscode, 'utf8');
+      valid = a.length === b.length && crypto.timingSafeEqual(a, b);
+    } else if (db.adminPasswordHash) {
+      valid = verifyPassword(password, db.adminPasswordHash);
+    } else {
+      res.status(400).json({ error: 'অ্যাডমিন পাসওয়ার্ড সেট করা নেই।' });
+      return;
+    }
+
+    if (!valid) {
+      res.status(401).json({ error: 'ওনার পাসওয়ার্ড সঠিক নয়।' });
+      return;
+    }
+
+    const currentToken = extractBearerToken(req);
+    const session = req.adminSession!;
+    const freshDefaults = createInitialState();
+
+    // 1. Separate Landing Page Reset (Orders, Plugins, Team remain untouched)
+    if (scope === 'landing-pages') {
+      const pageMode = req.body?.pageMode === 'all-default' ? 'all-default' : 'single-default';
+      if (pageMode === 'single-default') {
+        const targetId = String(req.body?.pageId || '').trim();
+        const idx = db.pages.findIndex((p) => p.id === targetId);
+        if (idx === -1) {
+          res.status(404).json({ error: 'নির্বাচিত ল্যান্ডিং পেজটি খুঁজে পাওয়া যায়নি।' });
+          return;
+        }
+        const existing = db.pages[idx];
+        pushPageRevisionSnapshot(db, existing);
+        const matchingSeed =
+          freshDefaults.pages.find((sp) => sp.id === existing.id) || freshDefaults.pages[0];
+        const now = new Date().toISOString();
+        db.pages[idx] = {
+          ...JSON.parse(JSON.stringify(matchingSeed)),
+          id: existing.id,
+          slug: existing.slug,
+          isDefault: existing.isDefault,
+          viewsCount: existing.viewsCount,
+          createdAt: existing.createdAt,
+          updatedAt: now,
+        };
+        saveDb(db);
+        res.json({
+          ok: true,
+          loggedOut: false,
+          message: `“${existing.brandName}” ল্যান্ডিং পেজটি ডিফল্ট ডিজাইনে রিসেট হয়েছে। প্রয়োজনে আনডু করে আগের অবস্থায় ফিরতে পারবেন।`,
+          dashboard: {
+            pages: db.pages,
+            pageUndoCounts: getPageUndoCounts(db),
+            orders: db.orders,
+            highlightOffers: db.highlightOffers || [],
+            plugins: sanitizePluginsForAdmin(db.plugins),
+            envPasscodeActive: Boolean(envPasscode),
+            currentRole: session.role,
+            currentUserName: session.userName,
+            adminUsers: (db.adminUsers || []).map(toPublicAdminUser),
+            trash: (db.trash || []).map(sanitizeTrashItemForClient),
+            databaseSummary: getDatabaseSummary(db),
+          },
+        });
+        return;
+      }
+
+      db.pages = freshDefaults.pages;
+      saveDb(db);
+      res.json({
+        ok: true,
+        loggedOut: false,
+        message: 'সব ল্যান্ডিং পেজ শুরুর ডিফল্ট অবস্থায় ফিরিয়ে আনা হয়েছে। অর্ডার ও অ্যাডমিন হিসাব অক্ষত রয়েছে।',
+        dashboard: {
+          pages: db.pages,
+          pageUndoCounts: getPageUndoCounts(db),
+          orders: db.orders,
+          highlightOffers: db.highlightOffers || [],
+          plugins: sanitizePluginsForAdmin(db.plugins),
+          envPasscodeActive: Boolean(envPasscode),
+          currentRole: session.role,
+          currentUserName: session.userName,
+          adminUsers: (db.adminUsers || []).map(toPublicAdminUser),
+          trash: (db.trash || []).map(sanitizeTrashItemForClient),
+          databaseSummary: getDatabaseSummary(db),
+        },
+      });
+      return;
+    }
+
+    // 2. Selective Admin Panel Reset (Landing page designs & setups are NEVER overwritten)
+    const rawTargets =
+      scope === 'admin-selective'
+        ? (req.body?.targets as Record<string, unknown> | undefined) || {}
+        : req.body?.mode === 'orders-analytics'
+          ? { orders: true, views: true, trash: true }
+          : { orders: true, views: true, trash: true, plugins: true, team: true, ownerPassword: Boolean(req.body?.resetOwnerPassword) };
+
+    const targets = {
+      orders: Boolean(rawTargets.orders),
+      views: Boolean(rawTargets.views),
+      trash: Boolean(rawTargets.trash),
+      plugins: Boolean(rawTargets.plugins),
+      team: Boolean(rawTargets.team),
+      ownerPassword: Boolean(rawTargets.ownerPassword) && !envPasscode,
+    };
+
+    if (
+      !targets.orders &&
+      !targets.views &&
+      !targets.trash &&
+      !targets.plugins &&
+      !targets.team &&
+      !targets.ownerPassword
+    ) {
+      res.status(400).json({ error: 'কমপক্ষে একটি রিসেট অপশন সিলেক্ট করুন।' });
+      return;
+    }
+
+    const resetLabels: string[] = [];
+
+    if (targets.orders) {
+      for (const order of db.orders) {
+        if (order.status !== 'cancelled' && order.status !== 'returned') {
+          const targetPage = db.pages.find((p) => p.id === order.pageId);
+          const targetVariant = targetPage?.variants.find(
+            (v) => v.id === order.variantId
+          );
+          if (targetVariant) {
+            targetVariant.stock += Math.max(0, Number(order.quantity) || 0);
+          }
+        }
+      }
+      db.orders = [];
+      resetLabels.push('অর্ডার ও বিক্রয় হিসাব');
+    }
+
+    if (targets.views) {
+      db.pages = db.pages.map((p) => ({
+        ...p,
+        viewsCount: 0,
+        updatedAt: new Date().toISOString(),
+      }));
+      resetLabels.push('পেজ ভিজিট কাউন্টার');
+    }
+
+    if (targets.trash) {
+      db.trash = [];
+      resetLabels.push('ডিলিট বক্স');
+    }
+
+    if (targets.plugins) {
+      db.plugins = freshDefaults.plugins;
+      resetLabels.push('প্লাগিন সেটিংস');
+    }
+
+    if (targets.team) {
+      db.adminUsers = [];
+      for (const token of activeSessions.keys()) {
+        if (token !== currentToken) {
+          activeSessions.delete(token);
+        }
+      }
+      saveSessions(activeSessions);
+      resetLabels.push('টিম মেম্বার');
+    }
+
+    if (targets.team || targets.ownerPassword) {
+      clearAdminAccessVault({
+        clearUsers: targets.team,
+        clearOwnerHash: targets.ownerPassword,
+      });
+    }
+
+    if (targets.ownerPassword) {
+      db.adminPasswordHash = null;
+      saveDb(db);
+      activeSessions.clear();
+      saveSessions(activeSessions);
+      res.json({
+        ok: true,
+        loggedOut: true,
+        message: 'নির্বাচিত অংশ ও ওনার পাসওয়ার্ড রিসেট হয়েছে (ল্যান্ডিং পেজ সুরক্ষিত আছে)। এখন নতুন পাসওয়ার্ড সেট করুন।',
+      });
+      return;
+    }
+
+    saveDb(db);
+    res.json({
+      ok: true,
+      loggedOut: false,
+      message: `রিসেট সম্পন্ন (${resetLabels.join(', ')}) — আপনার ল্যান্ডিং পেজগুলো সম্পূর্ণ অক্ষত রয়েছে।`,
+      dashboard: {
+        pages: db.pages,
+        pageUndoCounts: getPageUndoCounts(db),
+        orders: db.orders,
+        highlightOffers: db.highlightOffers || [],
+        plugins: sanitizePluginsForAdmin(db.plugins),
+        envPasscodeActive: Boolean(envPasscode),
+        currentRole: session.role,
+        currentUserName: session.userName,
+        adminUsers: (db.adminUsers || []).map(toPublicAdminUser),
+        trash: (db.trash || []).map(sanitizeTrashItemForClient),
+        databaseSummary: getDatabaseSummary(db),
+      },
+    });
+  });
+
+  // Owner-Only: Create Approved Team Member Directly
+  app.post('/api/admin/team/users', requireAdmin, requireOwner, (req, res) => {
+    const name = String(req.body?.name || '').trim();
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const role: AdminUser['role'] =
+      req.body?.role === 'order-manager'
+        ? 'order-manager'
+        : req.body?.role === 'admin'
+          ? 'admin'
+          : 'co-admin';
+    const note = String(req.body?.note || '').trim().slice(0, 200);
+
+    if (name.length < 2 || !email || email.length < 4 || /\s/.test(email)) {
+      res.status(400).json({ error: 'সঠিক নাম এবং ইমেইল/ইউজারনেম দিন।' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ error: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+      return;
+    }
+
+    const result = mutateDb((db) => {
+      const users = db.adminUsers || [];
+      if (users.some((u) => u.email.toLowerCase() === email)) {
+        return { conflict: true as const };
+      }
+      const now = new Date().toISOString();
+      const created: StoredAdminUser = {
+        id: `adm-${crypto.randomBytes(4).toString('hex')}`,
+        name,
+        email,
+        role,
+        status: 'active',
+        note,
+        passwordHash: hashPassword(password),
+        createdAt: now,
+        approvedAt: now,
+      };
+      db.adminUsers = [created, ...users];
+      return { conflict: false as const, created };
+    });
+
+    if (result.conflict) {
+      res.status(409).json({ error: 'এই ইমেইল দিয়ে আগেই একজন অ্যাডমিন যুক্ত আছেন।' });
+      return;
+    }
+
+    res.status(201).json({ user: toPublicAdminUser(result.created) });
+  });
+
+  // Owner-Only: Approve, Suspend, or Change Role for Team Member
+  app.patch('/api/admin/team/users/:id', requireAdmin, requireOwner, (req, res) => {
+    const updatedUser = mutateDb((db) => {
+      const users = db.adminUsers || [];
+      const target = users.find((u) => u.id === req.params.id);
+      if (!target) return null;
+
+      if (
+        req.body?.status === 'active' ||
+        req.body?.status === 'pending' ||
+        req.body?.status === 'suspended'
+      ) {
+        target.status = req.body.status;
+        if (target.status === 'active' && !target.approvedAt) {
+          target.approvedAt = new Date().toISOString();
+        }
+        if (target.status !== 'active') {
+          revokeUserSessions(target.id);
+        }
+      }
+      if (
+        req.body?.role === 'admin' ||
+        req.body?.role === 'co-admin' ||
+        req.body?.role === 'order-manager'
+      ) {
+        target.role = req.body.role;
+        revokeUserSessions(target.id);
+      }
+      return target;
+    });
+
+    if (!updatedUser) {
+      res.status(404).json({ error: 'Admin user not found.' });
+      return;
+    }
+    res.json({ user: toPublicAdminUser(updatedUser) });
+  });
+
+  // Owner-Only: Move Team Member to Trash Box
+  app.delete('/api/admin/team/users/:id', requireAdmin, requireOwner, (req: AuthenticatedRequest, res) => {
+    const trashEntry = mutateDb((db) => {
+      const users = db.adminUsers || [];
+      const idx = users.findIndex((u) => u.id === req.params.id);
+      if (idx === -1) return null;
+
+      const [removed] = users.splice(idx, 1);
+      revokeUserSessions(removed.id);
+      db.adminUsers = users;
+      return pushToTrash(db, {
+        id: `trash-${crypto.randomBytes(4).toString('hex')}`,
+        type: 'team-user',
+        title: removed.name,
+        subtitle: `${removed.email} · ${removed.role}`,
+        deletedAt: new Date().toISOString(),
+        deletedBy: req.adminSession?.userName || 'Store Owner',
+        payload: removed,
+      });
+    });
+
+    if (!trashEntry) {
+      res.status(404).json({ error: 'Admin user not found.' });
+      return;
+    }
+    res.json({ ok: true, trashItem: sanitizeTrashItemForClient(trashEntry) });
+  });
+
+  // Owner-Only: Database Persistence Summary, Backup Export & Restore Import
+  app.get('/api/admin/database/summary', requireAdmin, requireOwner, (_req, res) => {
+    const db = loadDb();
+    res.json(getDatabaseSummary(db));
+  });
+
+  app.post('/api/admin/database/export', requireAdmin, requireOwner, (_req, res) => {
+    const db = loadDb();
+    res.json(buildPortableDatabaseExport(db));
+  });
+
+  app.post('/api/admin/database/import', requireAdmin, requireOwner, (req, res) => {
+    const payload = req.body as Record<string, unknown>;
+    const rawCollections =
+      payload?.collections && typeof payload.collections === 'object'
+        ? (payload.collections as Record<string, unknown>)
+        : payload;
+
+    if (!rawCollections || !Array.isArray(rawCollections.pages)) {
+      res.status(400).json({
+        error: 'সঠিক ব্যাকআপ বা ডাটাবেজ JSON ফাইল দিন।',
+      });
+      return;
+    }
+
+    const imported = mutateDb((db) => {
+      const nextPages = (rawCollections.pages as LandingPage[]).filter(
+        (p) => p && typeof p.id === 'string' && typeof p.slug === 'string'
+      );
+      if (nextPages.length === 0) {
+        return { error: 'ব্যাকআপ ফাইলে কোনো বৈধ ল্যান্ডিং পেজ পাওয়া যায়নি।' };
+      }
+
+      db.pages = nextPages;
+      if (Array.isArray(rawCollections.highlightOffers)) {
+        db.highlightOffers = (rawCollections.highlightOffers as HighlightOffer[]).filter(
+          (o) => o && typeof o.id === 'string' && typeof o.title === 'string'
+        );
+      }
+      if (Array.isArray(rawCollections.orders)) {
+        db.orders = rawCollections.orders as Order[];
+      }
+      if (Array.isArray(rawCollections.adminUsers)) {
+        db.adminUsers = (rawCollections.adminUsers as StoredAdminUser[]).filter(
+          (u) => u && typeof u.id === 'string' && typeof u.email === 'string' && typeof u.passwordHash === 'string'
+        );
+      }
+      if (Array.isArray(rawCollections.trash)) {
+        db.trash = rawCollections.trash as StoredTrashItem[];
+      }
+      if (rawCollections.plugins && typeof rawCollections.plugins === 'object') {
+        db.plugins = {
+          ...db.plugins,
+          ...(rawCollections.plugins as Partial<PluginSettings>),
+        };
+      }
+      if (
+        rawCollections.pageHistory &&
+        typeof rawCollections.pageHistory === 'object' &&
+        !Array.isArray(rawCollections.pageHistory)
+      ) {
+        db.pageHistory = rawCollections.pageHistory as Record<string, LandingPage[]>;
+      }
+      const sysCfg = rawCollections.systemConfig as Record<string, unknown> | undefined;
+      if (sysCfg && typeof sysCfg.adminPasswordHash === 'string' && sysCfg.adminPasswordHash.includes(':')) {
+        db.adminPasswordHash = sysCfg.adminPasswordHash;
+      }
+      return { ok: true as const, db };
+    });
+
+    if ('error' in imported) {
+      res.status(400).json({ error: imported.error });
+      return;
+    }
+
+    const db = imported.db;
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+    res.json({
+      ok: true,
+      message: `ব্যাকআপ সফলভাবে রিস্টোর হয়েছে (${db.pages.length}টি পেজ, ${(db.adminUsers || []).length} জন অ্যাডমিন ইউজার, ${db.orders.length}টি অর্ডার)।`,
+      dashboard: {
+        pages: db.pages,
+        pageUndoCounts: getPageUndoCounts(db),
+        orders: db.orders,
+        highlightOffers: db.highlightOffers || [],
+        plugins: sanitizePluginsForAdmin(db.plugins),
+        envPasscodeActive: Boolean(envPasscode),
+        currentRole: 'owner',
+        currentUserName: 'Store Owner',
+        adminUsers: (db.adminUsers || []).map(toPublicAdminUser),
+        trash: (db.trash || []).map(sanitizeTrashItemForClient),
+        databaseSummary: getDatabaseSummary(db),
+      },
+    });
+  });
+
+  // Admin: Dashboard Payload
+  app.get('/api/admin/dashboard', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const db = loadDb();
+    const session = req.adminSession!;
+    const visibleTrash = (db.trash || [])
+      .filter((item) => canAccessTrashType(session.role, item.type))
+      .map(sanitizeTrashItemForClient);
+    res.json({
+      pages: db.pages,
+      pageUndoCounts: getPageUndoCounts(db),
+      orders: db.orders,
+      highlightOffers: db.highlightOffers || [],
+      plugins: sanitizePluginsForAdmin(db.plugins),
+      envPasscodeActive: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+      currentRole: session.role,
+      currentUserName: session.userName,
+      adminUsers:
+        session.role === 'owner'
+          ? (db.adminUsers || []).map(toPublicAdminUser)
+          : undefined,
+      trash: visibleTrash,
+      databaseSummary:
+        session.role === 'owner' ? getDatabaseSummary(db) : undefined,
+    });
+  });
+
+  // Admin: Highlight Offers / Order Bump CRUD
+  app.post('/api/admin/offers', requireAdmin, requirePageEditor, (req, res) => {
+    const built = buildSanitizedHighlightOffer(req.body as Partial<HighlightOffer>);
+    if (!built.ok) {
+      res.status(400).json({ error: built.error });
+      return;
+    }
+    const offers = mutateDb((db) => {
+      db.highlightOffers = [built.offer, ...(db.highlightOffers || [])];
+      return db.highlightOffers;
+    });
+    res.status(201).json({ offer: built.offer, highlightOffers: offers });
+  });
+
+  app.put('/api/admin/offers/:id', requireAdmin, requirePageEditor, (req, res) => {
+    const outcome = mutateDb((db) => {
+      const list = db.highlightOffers || [];
+      const idx = list.findIndex((o) => o.id === req.params.id);
+      if (idx === -1) {
+        return { found: false as const };
+      }
+      const built = buildSanitizedHighlightOffer(
+        req.body as Partial<HighlightOffer>,
+        list[idx]
+      );
+      if (!built.ok) {
+        return { found: true as const, ok: false as const, error: built.error };
+      }
+      list[idx] = built.offer;
+      db.highlightOffers = list;
+      return {
+        found: true as const,
+        ok: true as const,
+        offer: built.offer,
+        highlightOffers: list,
+      };
+    });
+
+    if (!outcome.found) {
+      res.status(404).json({ error: 'হাইলাইট অফারটি খুঁজে পাওয়া যায়নি।' });
+      return;
+    }
+    if (!outcome.ok) {
+      res.status(400).json({ error: outcome.error });
+      return;
+    }
+    res.json({ offer: outcome.offer, highlightOffers: outcome.highlightOffers });
+  });
+
+  app.delete('/api/admin/offers/:id', requireAdmin, requirePageEditor, (req, res) => {
+    const outcome = mutateDb((db) => {
+      const list = db.highlightOffers || [];
+      const idx = list.findIndex((o) => o.id === req.params.id);
+      if (idx === -1) {
+        return { found: false as const };
+      }
+      list.splice(idx, 1);
+      db.highlightOffers = list;
+      return { found: true as const, highlightOffers: list };
+    });
+    if (!outcome.found) {
+      res.status(404).json({ error: 'হাইলাইট অফারটি খুঁজে পাওয়া যায়নি।' });
+      return;
+    }
+    res.json({ ok: true, highlightOffers: outcome.highlightOffers });
+  });
+
+  // Admin: Create Landing Page
+  app.post('/api/admin/pages', requireAdmin, requirePageEditor, (req, res) => {
+    const db = loadDb();
+    const input = req.body as Partial<LandingPage>;
+    const baseSlug = slugify(input.slug || input.brandName || 'product');
+    let uniqueSlug = baseSlug;
+    let counter = 2;
+    while (db.pages.some((p) => p.slug.toLowerCase() === uniqueSlug)) {
+      uniqueSlug = `${baseSlug}-${counter++}`;
+    }
+
+    const now = new Date().toISOString();
+    const baseAccent = sanitizeHexColor(input.accentColor, '#EA580C');
+    const newPage: LandingPage = {
+      id: `page-${crypto.randomBytes(4).toString('hex')}`,
+      slug: uniqueSlug,
+      isDefault: Boolean(input.isDefault) || db.pages.length === 0,
+      status: input.status === 'draft' ? 'draft' : 'active',
+      theme: sanitizeThemeId(input.theme),
+      layoutVariant: sanitizeLayoutVariant(input.layoutVariant),
+      accentColor: baseAccent,
+      brandName: String(input.brandName || 'Habilux Shop').trim(),
+      brandDisplayMode: sanitizeBrandDisplayMode(input.brandDisplayMode),
+      shopAddress: String(input.shopAddress || 'ঢাকা, বাংলাদেশ').trim(),
+      brandPhone: String(input.brandPhone || '01881123353').trim(),
+      whatsappNumber: String(input.whatsappNumber || '01881123353').trim(),
+      kickerText: String(input.kickerText || 'স্পেশাল অফার').trim(),
+      headline: String(
+        input.headline || 'প্রিমিয়াম কোয়ালিটি প্রোডাক্ট এখন স্পেশাল ডিসকাউন্টে!'
+      ).trim(),
+      headlineHighlight: String(input.headlineHighlight || 'স্পেশাল ডিসকাউন্টে').trim(),
+      headlineTextColor: sanitizeOptionalHexColor(input.headlineTextColor),
+      headlineHighlightColor: sanitizeHexColor(input.headlineHighlightColor, baseAccent),
+      headlineHighlightStyle: sanitizeHighlightStyle(input.headlineHighlightStyle),
+      subheadline: String(input.subheadline || '').trim(),
+      ctaText: String(input.ctaText || 'অর্ডার করুন').trim(),
+      showHeroCta: input.showHeroCta ?? true,
+      heroCtaColor: sanitizeHexColor(input.heroCtaColor, baseAccent),
+      showMidCta: input.showMidCta ?? true,
+      midCtaText: String(input.midCtaText || input.ctaText || 'অর্ডার করুন').trim(),
+      midCtaColor: sanitizeHexColor(input.midCtaColor, baseAccent),
+      midCtaStyle: input.midCtaStyle === 'solid' ? 'solid' : 'dark',
+      confirmCtaText: String(input.confirmCtaText || 'কনফার্ম অর্ডার').trim(),
+      confirmCtaColor: sanitizeHexColor(input.confirmCtaColor, baseAccent),
+      confirmCtaShape: sanitizeConfirmButtonShape(input.confirmCtaShape),
+      buttonAnimation: sanitizeButtonAnimation(input.buttonAnimation),
+      heroCtaAnimation: sanitizeButtonAnimation(input.heroCtaAnimation || 'sway'),
+      midCtaAnimation: sanitizeButtonAnimation(input.midCtaAnimation || 'tap-press'),
+      confirmCtaAnimation: sanitizeButtonAnimation(
+        input.confirmCtaAnimation || 'ripple-ring'
+      ),
+      buttonGlowIntensity: sanitizeGlowIntensity(input.buttonGlowIntensity),
+      heroCtaGlow: sanitizeGlowIntensity(input.heroCtaGlow || input.buttonGlowIntensity),
+      midCtaGlow: sanitizeGlowIntensity(input.midCtaGlow || input.buttonGlowIntensity),
+      confirmCtaGlow: sanitizeGlowIntensity(
+        input.confirmCtaGlow || input.buttonGlowIntensity
+      ),
+      trustPoints:
+        Array.isArray(input.trustPoints) && input.trustPoints.length > 0
+          ? input.trustPoints
+          : ['ক্যাশ অন ডেলিভারি', 'পণ্য দেখে টাকা দিন'],
+      heroImages:
+        Array.isArray(input.heroImages) && input.heroImages.length > 0
+          ? input.heroImages.map(sanitizeImageUrl).filter(Boolean)
+          : ['/src/assets/images/anchor_lifestyle_living_1795409089585.jpg'],
+      videoUrl: String(input.videoUrl || '').trim(),
+      countdownEnabled: input.countdownEnabled ?? true,
+      countdownHours: Number(input.countdownHours ?? 12),
+      countdownLanguage: sanitizeCountdownLanguage(input.countdownLanguage),
+      countdownLabel:
+        input.countdownLabel !== undefined
+          ? String(input.countdownLabel).trim()
+          : 'LIMITED TIME OFFER',
+      socialProofText: String(
+        input.socialProofText || 'গত ১২ ঘণ্টায় ৩০+ জন এই পণ্যটি অর্ডার করেছেন'
+      ).trim(),
+      checkoutTitle: String(
+        input.checkoutTitle || 'অর্ডার করতে নিচের ফরমটি পূরণ করুন'
+      ).trim(),
+      checkoutSubtitle: String(input.checkoutSubtitle || 'শেষ ধাপ').trim(),
+      billingLanguage: sanitizeBillingLanguage(input.billingLanguage),
+      billingHeading: String(input.billingHeading || '').trim(),
+      billingNameLabel: String(input.billingNameLabel || '').trim(),
+      billingPhoneLabel: String(input.billingPhoneLabel || '').trim(),
+      billingAddressLabel: String(input.billingAddressLabel || '').trim(),
+      billingRegionLabel: String(input.billingRegionLabel || '').trim(),
+      orderSummaryTitle: String(input.orderSummaryTitle || '').trim(),
+      featuresTitle: String(input.featuresTitle || 'পণ্যের বিশেষ বৈশিষ্ট্য').trim(),
+      features: Array.isArray(input.features) ? input.features : [],
+      reviews: sanitizeReviewsList(input.reviews, true),
+      faqs: Array.isArray(input.faqs) ? input.faqs : [],
+      variants:
+        Array.isArray(input.variants) && input.variants.length > 0
+          ? input.variants
+          : [
+              {
+                id: `var-${crypto.randomBytes(3).toString('hex')}`,
+                name: 'Standard Edition',
+                sku: 'SKU-001',
+                image: '/src/assets/images/anchor_clock_black_1795409090018.jpg',
+                regularPrice: 1490,
+                offerPrice: 990,
+                stock: 25,
+              },
+            ],
+      shippingInsideLabel: String(
+        input.shippingInsideLabel || 'ঢাকার সিটির মধ্যে:'
+      ).trim(),
+      shippingInsideFee: Number(input.shippingInsideFee ?? 80),
+      shippingOutsideLabel: String(
+        input.shippingOutsideLabel || 'ঢাকার বাইরে:'
+      ).trim(),
+      shippingOutsideFee: Number(input.shippingOutsideFee ?? 150),
+      freeShippingThreshold: Number(input.freeShippingThreshold ?? 0),
+      codEnabled: input.codEnabled ?? true,
+      codNote: String(
+        input.codNote ||
+          'অর্ডার কনফার্ম করার পরে রিটার্ন বা ক্যান্সেল করলে অবশ্যই ডেলিভারি চার্জ দিতে হবে।'
+      ).trim(),
+      bkashEnabled: input.bkashEnabled ?? false,
+      bkashNumber: String(input.bkashNumber || '').trim(),
+      bkashNote: String(input.bkashNote || '').trim(),
+      currencySymbol: String(input.currencySymbol || '৳').trim(),
+      viewsCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (newPage.isDefault) {
+      db.pages.forEach((p) => {
+        p.isDefault = false;
+      });
+    }
+
+    db.pages.unshift(newPage);
+    saveDb(db);
+    res.status(201).json({ page: newPage });
+  });
+
+  // Admin: Update Landing Page
+  app.put('/api/admin/pages/:id', requireAdmin, requirePageEditor, (req, res) => {
+    const db = loadDb();
+    const idx = db.pages.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Landing page not found.' });
+      return;
+    }
+
+    const existing = db.pages[idx];
+    const input = req.body as Partial<LandingPage>;
+    const nextSlug = input.slug ? slugify(input.slug) : existing.slug;
+    const conflict = db.pages.some(
+      (p) => p.id !== existing.id && p.slug.toLowerCase() === nextSlug
+    );
+    if (conflict) {
+      res.status(409).json({ error: 'Another landing page already uses this URL slug.' });
+      return;
+    }
+
+    const nextAccent = sanitizeHexColor(input.accentColor, existing.accentColor);
+    const updated: LandingPage = {
+      ...existing,
+      ...input,
+      id: existing.id,
+      slug: nextSlug,
+      viewsCount: existing.viewsCount,
+      createdAt: existing.createdAt,
+      theme: sanitizeThemeId(input.theme, existing.theme),
+      layoutVariant:
+        input.layoutVariant !== undefined
+          ? sanitizeLayoutVariant(input.layoutVariant)
+          : existing.layoutVariant,
+      brandDisplayMode:
+        input.brandDisplayMode !== undefined
+          ? sanitizeBrandDisplayMode(input.brandDisplayMode)
+          : existing.brandDisplayMode || 'watermark',
+      shopAddress:
+        input.shopAddress !== undefined
+          ? String(input.shopAddress || '').trim() || 'ঢাকা, বাংলাদেশ'
+          : existing.shopAddress || 'ঢাকা, বাংলাদেশ',
+      accentColor: nextAccent,
+      headlineTextColor:
+        input.headlineTextColor !== undefined
+          ? sanitizeOptionalHexColor(input.headlineTextColor)
+          : existing.headlineTextColor || '',
+      headlineHighlightColor:
+        input.headlineHighlightColor !== undefined
+          ? sanitizeHexColor(input.headlineHighlightColor, nextAccent)
+          : existing.headlineHighlightColor || nextAccent,
+      headlineHighlightStyle:
+        input.headlineHighlightStyle !== undefined
+          ? sanitizeHighlightStyle(input.headlineHighlightStyle)
+          : existing.headlineHighlightStyle || 'color',
+      heroCtaColor: sanitizeHexColor(input.heroCtaColor, nextAccent),
+      midCtaColor: sanitizeHexColor(input.midCtaColor, nextAccent),
+      midCtaStyle: input.midCtaStyle === 'solid' ? 'solid' : 'dark',
+      confirmCtaColor: sanitizeHexColor(input.confirmCtaColor, nextAccent),
+      confirmCtaShape:
+        input.confirmCtaShape !== undefined
+          ? sanitizeConfirmButtonShape(input.confirmCtaShape)
+          : existing.confirmCtaShape || 'rounded-rect',
+      buttonAnimation:
+        input.buttonAnimation !== undefined
+          ? sanitizeButtonAnimation(input.buttonAnimation)
+          : existing.buttonAnimation || 'sway',
+      heroCtaAnimation:
+        input.heroCtaAnimation !== undefined
+          ? sanitizeButtonAnimation(input.heroCtaAnimation)
+          : existing.heroCtaAnimation || 'sway',
+      midCtaAnimation:
+        input.midCtaAnimation !== undefined
+          ? sanitizeButtonAnimation(input.midCtaAnimation)
+          : existing.midCtaAnimation || 'tap-press',
+      confirmCtaAnimation:
+        input.confirmCtaAnimation !== undefined
+          ? sanitizeButtonAnimation(input.confirmCtaAnimation)
+          : existing.confirmCtaAnimation || 'ripple-ring',
+      buttonGlowIntensity:
+        input.buttonGlowIntensity !== undefined
+          ? sanitizeGlowIntensity(input.buttonGlowIntensity)
+          : existing.buttonGlowIntensity || 'strong',
+      heroCtaGlow:
+        input.heroCtaGlow !== undefined
+          ? sanitizeGlowIntensity(input.heroCtaGlow)
+          : existing.heroCtaGlow || existing.buttonGlowIntensity || 'strong',
+      midCtaGlow:
+        input.midCtaGlow !== undefined
+          ? sanitizeGlowIntensity(input.midCtaGlow)
+          : existing.midCtaGlow || existing.buttonGlowIntensity || 'strong',
+      confirmCtaGlow:
+        input.confirmCtaGlow !== undefined
+          ? sanitizeGlowIntensity(input.confirmCtaGlow)
+          : existing.confirmCtaGlow || existing.buttonGlowIntensity || 'strong',
+      countdownLanguage:
+        input.countdownLanguage !== undefined
+          ? sanitizeCountdownLanguage(input.countdownLanguage)
+          : existing.countdownLanguage || 'bn',
+      countdownLabel:
+        input.countdownLabel !== undefined
+          ? String(input.countdownLabel).trim()
+          : existing.countdownLabel ?? 'LIMITED TIME OFFER',
+      billingLanguage:
+        input.billingLanguage !== undefined
+          ? sanitizeBillingLanguage(input.billingLanguage)
+          : existing.billingLanguage || 'both',
+      billingHeading:
+        input.billingHeading !== undefined
+          ? String(input.billingHeading || '').trim()
+          : existing.billingHeading || '',
+      billingNameLabel:
+        input.billingNameLabel !== undefined
+          ? String(input.billingNameLabel || '').trim()
+          : existing.billingNameLabel || '',
+      billingPhoneLabel:
+        input.billingPhoneLabel !== undefined
+          ? String(input.billingPhoneLabel || '').trim()
+          : existing.billingPhoneLabel || '',
+      billingAddressLabel:
+        input.billingAddressLabel !== undefined
+          ? String(input.billingAddressLabel || '').trim()
+          : existing.billingAddressLabel || '',
+      billingRegionLabel:
+        input.billingRegionLabel !== undefined
+          ? String(input.billingRegionLabel || '').trim()
+          : existing.billingRegionLabel || '',
+      orderSummaryTitle:
+        input.orderSummaryTitle !== undefined
+          ? String(input.orderSummaryTitle || '').trim()
+          : existing.orderSummaryTitle || '',
+      heroImages: Array.isArray(input.heroImages)
+        ? input.heroImages.map(sanitizeImageUrl).filter(Boolean)
+        : existing.heroImages,
+      reviews: Array.isArray(input.reviews)
+        ? sanitizeReviewsList(input.reviews, false)
+        : existing.reviews,
+      variants: Array.isArray(input.variants)
+        ? input.variants.map((v, vIdx) => ({
+            ...v,
+            id: String(v.id || `var-${crypto.randomBytes(3).toString('hex')}-${vIdx}`),
+            name: String(v.name || 'Standard Edition').trim(),
+            sku: String(v.sku || `SKU-${vIdx + 1}`).trim(),
+            image: sanitizeImageUrl(v.image) || existing.variants[0]?.image || '',
+            regularPrice: Math.max(0, Math.round(Number(v.regularPrice) || 0)),
+            offerPrice: Math.max(0, Math.round(Number(v.offerPrice) || 0)),
+            stock: Math.max(0, Math.floor(Number(v.stock) || 0)),
+          }))
+        : existing.variants,
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (updated.isDefault) {
+      db.pages.forEach((p) => {
+        p.isDefault = p.id === updated.id;
+      });
+    }
+
+    pushPageRevisionSnapshot(db, existing);
+    db.pages[idx] = updated;
+    saveDb(db);
+    res.json({ page: updated, pageUndoCounts: getPageUndoCounts(db) });
+  });
+
+  // Admin: Undo Last Saved Change on a Specific Landing Page
+  app.post('/api/admin/pages/:id/undo', requireAdmin, requirePageEditor, (req, res) => {
+    const db = loadDb();
+    const idx = db.pages.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'ল্যান্ডিং পেজটি খুঁজে পাওয়া যায়নি।' });
+      return;
+    }
+    const existing = db.pages[idx];
+    const stack = db.pageHistory?.[existing.id];
+    if (!Array.isArray(stack) || stack.length === 0) {
+      res.status(400).json({ error: 'এই পেজটির জন্য আনডু করার মতো কোনো পূর্বের সংস্করণ নেই।' });
+      return;
+    }
+
+    const [previousRevision, ...remaining] = stack;
+    db.pageHistory = {
+      ...(db.pageHistory || {}),
+      [existing.id]: remaining,
+    };
+
+    let safeSlug = previousRevision.slug || existing.slug;
+    if (
+      db.pages.some(
+        (p) => p.id !== existing.id && p.slug.toLowerCase() === safeSlug.toLowerCase()
+      )
+    ) {
+      safeSlug = existing.slug;
+    }
+
+    const restoredPage: LandingPage = {
+      ...previousRevision,
+      id: existing.id,
+      slug: safeSlug,
+      isDefault: existing.isDefault,
+      viewsCount: existing.viewsCount,
+      updatedAt: new Date().toISOString(),
+    };
+    db.pages[idx] = restoredPage;
+    saveDb(db);
+    res.json({
+      page: restoredPage,
+      pageUndoCounts: getPageUndoCounts(db),
+      message: `“${restoredPage.brandName}” আগের সেভ করা অবস্থায় সফলভাবে আনডু করা হয়েছে।`,
+    });
+  });
+
+  // Admin: Quick Reset a Single Landing Page to Default Template (Undoable)
+  app.post('/api/admin/pages/:id/reset', requireAdmin, requirePageEditor, (req, res) => {
+    const db = loadDb();
+    const idx = db.pages.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'ল্যান্ডিং পেজটি খুঁজে পাওয়া যায়নি।' });
+      return;
+    }
+    const existing = db.pages[idx];
+    pushPageRevisionSnapshot(db, existing);
+    const freshDefaults = createInitialState();
+    const matchingSeed =
+      freshDefaults.pages.find((sp) => sp.id === existing.id) || freshDefaults.pages[0];
+    const now = new Date().toISOString();
+    const resetPage: LandingPage = {
+      ...JSON.parse(JSON.stringify(matchingSeed)),
+      id: existing.id,
+      slug: existing.slug,
+      isDefault: existing.isDefault,
+      viewsCount: existing.viewsCount,
+      createdAt: existing.createdAt,
+      updatedAt: now,
+    };
+    db.pages[idx] = resetPage;
+    saveDb(db);
+    res.json({
+      page: resetPage,
+      pageUndoCounts: getPageUndoCounts(db),
+      message: `“${existing.brandName}” ডিফল্ট ডিজাইনে রিসেট হয়েছে — প্রয়োজনে আনডু বাটনে ক্লিক করে আগের ডিজাইনে ফিরতে পারবেন।`,
+    });
+  });
+
+  // Admin: Set Default Root Landing Page
+  app.post('/api/admin/pages/:id/set-default', requireAdmin, requirePageEditor, (req, res) => {
+    const db = loadDb();
+    const target = db.pages.find((p) => p.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Landing page not found.' });
+      return;
+    }
+    db.pages.forEach((p) => {
+      p.isDefault = p.id === target.id;
+      if (p.id === target.id) {
+        p.status = 'active';
+      }
+    });
+    saveDb(db);
+    res.json({ pages: db.pages });
+  });
+
+  // Admin: Duplicate Landing Page
+  app.post('/api/admin/pages/:id/duplicate', requireAdmin, requirePageEditor, (req, res) => {
+    const db = loadDb();
+    const source = db.pages.find((p) => p.id === req.params.id);
+    if (!source) {
+      res.status(404).json({ error: 'Landing page not found.' });
+      return;
+    }
+    let copySlug = `${source.slug}-copy`;
+    let n = 2;
+    while (db.pages.some((p) => p.slug === copySlug)) {
+      copySlug = `${source.slug}-copy-${n++}`;
+    }
+    const now = new Date().toISOString();
+    const cloned: LandingPage = {
+      ...JSON.parse(JSON.stringify(source)),
+      id: `page-${crypto.randomBytes(4).toString('hex')}`,
+      slug: copySlug,
+      isDefault: false,
+      viewsCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.pages.unshift(cloned);
+    saveDb(db);
+    res.status(201).json({ page: cloned });
+  });
+
+  // Admin: Move Landing Page to Trash Box
+  app.delete('/api/admin/pages/:id', requireAdmin, requirePageEditor, (req: AuthenticatedRequest, res) => {
+    const db = loadDb();
+    if (db.pages.length <= 1) {
+      res.status(400).json({ error: 'কমপক্ষে একটি ল্যান্ডিং পেজ সক্রিয় থাকতে হবে।' });
+      return;
+    }
+    const idx = db.pages.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Landing page not found.' });
+      return;
+    }
+    const removed = db.pages.splice(idx, 1)[0];
+    const archivedPage: LandingPage = { ...removed, isDefault: false };
+    if (removed.isDefault && db.pages[0]) {
+      db.pages[0].isDefault = true;
+    }
+    const trashEntry = pushToTrash(db, {
+      id: `trash-${crypto.randomBytes(4).toString('hex')}`,
+      type: 'page',
+      title: removed.brandName,
+      subtitle: `/p/${removed.slug} · ${removed.variants.length}টি ভ্যারিয়েন্ট`,
+      deletedAt: new Date().toISOString(),
+      deletedBy: req.adminSession?.userName || 'Admin',
+      payload: archivedPage,
+    });
+    saveDb(db);
+    res.json({ ok: true, trashItem: sanitizeTrashItemForClient(trashEntry) });
+  });
+
+  // Admin: Update Order
+  app.patch('/api/admin/orders/:id', requireAdmin, async (req, res) => {
+    const db = loadDb();
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const validStatuses: OrderStatus[] = [
+      'pending',
+      'confirmed',
+      'processing',
+      'shipped',
+      'delivered',
+      'cancelled',
+      'returned',
+    ];
+    const prevStatus = order.status;
+    const nextStatus =
+      req.body?.status && validStatuses.includes(req.body.status)
+        ? (req.body.status as OrderStatus)
+        : prevStatus;
+
+    const isStockReleased = (s: OrderStatus) =>
+      s === 'cancelled' || s === 'returned';
+    const wasReleased = isStockReleased(prevStatus);
+    const willBeReleased = isStockReleased(nextStatus);
+
+    if (wasReleased !== willBeReleased) {
+      const page = db.pages.find((p) => p.id === order.pageId);
+      const variant = page?.variants.find((v) => v.id === order.variantId);
+      if (variant) {
+        if (!wasReleased && willBeReleased) {
+          variant.stock += order.quantity;
+          page!.updatedAt = new Date().toISOString();
+        } else if (wasReleased && !willBeReleased) {
+          if (variant.stock < order.quantity) {
+            res.status(400).json({
+              error: `স্টকে পর্যাপ্ত পণ্য নেই (${variant.stock} পিস অবশিষ্ট)। অর্ডারটি পুনরায় সক্রিয় করতে আগে স্টক বাড়ান।`,
+            });
+            return;
+          }
+          variant.stock -= order.quantity;
+          page!.updatedAt = new Date().toISOString();
+        }
+      }
+    }
+
+    order.status = nextStatus;
+    if (typeof req.body?.adminNote === 'string') {
+      order.adminNote = req.body.adminNote.slice(0, 500);
+    }
+
+    const pluginsSnapshot = db.plugins;
+    const updatedPagesSnapshot = db.pages;
+    // Save BEFORE async Telegram notification so concurrent team/page mutations are never overwritten
+    saveDb(db);
+
+    if (
+      pluginsSnapshot.telegram.enabled &&
+      pluginsSnapshot.telegram.notifyOnStatusChange &&
+      prevStatus !== order.status
+    ) {
+      await dispatchTelegramNotification(
+        pluginsSnapshot,
+        `📦 অর্ডার আপডেট (#${order.id})\nস্ট্যাটাস: *${order.status.toUpperCase()}*\nক্রেতা: ${order.customerName} (${order.customerPhone})`
+      );
+    }
+
+    res.json({ order, pages: updatedPagesSnapshot });
+  });
+
+  // Admin: Resend Order Receipt to Telegram
+  app.post('/api/admin/orders/:id/telegram', requireAdmin, async (req, res) => {
+    const db = loadDb();
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const page = db.pages.find((p) => p.id === order.pageId);
+    const variant = page?.variants.find((v) => v.id === order.variantId);
+    const msgText = formatTelegramMessage(
+      db.plugins.telegram.customTemplate,
+      order,
+      { sku: variant?.sku, remainingStock: variant?.stock }
+    );
+    const tgResult = await dispatchTelegramNotification(db.plugins, msgText);
+    order.telegramStatus = tgResult.ok ? 'sent' : 'failed';
+    order.telegramError = tgResult.ok ? undefined : tgResult.error;
+    saveDb(db);
+    if (!tgResult.ok) {
+      res.status(400).json({ order, error: tgResult.error });
+      return;
+    }
+    res.json({ order });
+  });
+
+  // Admin: Move Order to Trash Box
+  app.delete('/api/admin/orders/:id', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const db = loadDb();
+    const idx = db.orders.findIndex((o) => o.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const [removed] = db.orders.splice(idx, 1);
+
+    // Restore stock when an active order is deleted/moved to trash
+    if (removed.status !== 'cancelled' && removed.status !== 'returned') {
+      const page = db.pages.find((p) => p.id === removed.pageId);
+      const variant = page?.variants.find((v) => v.id === removed.variantId);
+      if (variant) {
+        variant.stock += removed.quantity;
+        page!.updatedAt = new Date().toISOString();
+      }
+    }
+
+    const trashEntry = pushToTrash(db, {
+      id: `trash-${crypto.randomBytes(4).toString('hex')}`,
+      type: 'order',
+      title: `#${removed.id} — ${removed.customerName}`,
+      subtitle: `${removed.customerPhone} · ${removed.variantName} × ${removed.quantity} (${removed.grandTotal}৳)`,
+      deletedAt: new Date().toISOString(),
+      deletedBy: req.adminSession?.userName || 'Admin',
+      payload: removed,
+    });
+    saveDb(db);
+    res.json({
+      ok: true,
+      trashItem: sanitizeTrashItemForClient(trashEntry),
+      pages: db.pages,
+    });
+  });
+
+  // Admin: Restore Item from Trash Box (Undo Delete)
+  app.post('/api/admin/trash/:id/restore', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const db = loadDb();
+    const list = db.trash || [];
+    const idx = list.findIndex((item) => item.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'ডিলিট বক্সে আইটেমটি পাওয়া যায়নি।' });
+      return;
+    }
+    const item = list[idx];
+    if (!canAccessTrashType(req.adminSession!.role, item.type)) {
+      res.status(403).json({ error: 'এই আইটেমটি রিস্টোর করার অনুমতি আপনার নেই।' });
+      return;
+    }
+
+    if (item.type === 'order') {
+      const orderPayload = { ...(item.payload as Order) };
+      if (orderPayload.status !== 'cancelled' && orderPayload.status !== 'returned') {
+        const page = db.pages.find((p) => p.id === orderPayload.pageId);
+        const variant = page?.variants.find((v) => v.id === orderPayload.variantId);
+        if (variant) {
+          if (variant.stock < orderPayload.quantity) {
+            res.status(400).json({
+              error: `এই অর্ডারটি আনডু করতে পর্যাপ্ত স্টক নেই (${variant.stock} পিস অবশিষ্ট)। আগে স্টক বাড়িয়ে তারপর আনডু করুন।`,
+            });
+            return;
+          }
+          variant.stock -= orderPayload.quantity;
+          page!.updatedAt = new Date().toISOString();
+        }
+      }
+      if (db.orders.some((o) => o.id === orderPayload.id)) {
+        orderPayload.id = `${orderPayload.id}-R${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      }
+      db.orders.unshift(orderPayload);
+      db.orders.sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      list.splice(idx, 1);
+      db.trash = list;
+      saveDb(db);
+      res.json({
+        ok: true,
+        restoredType: 'order',
+        order: orderPayload,
+        pages: db.pages,
+      });
+      return;
+    }
+
+    if (item.type === 'page') {
+      const pagePayload = { ...(item.payload as LandingPage) };
+      if (db.pages.some((p) => p.id === pagePayload.id)) {
+        pagePayload.id = `page-${crypto.randomBytes(4).toString('hex')}`;
+      }
+      let nextSlug = pagePayload.slug;
+      let counter = 2;
+      while (db.pages.some((p) => p.slug.toLowerCase() === nextSlug.toLowerCase())) {
+        nextSlug = `${pagePayload.slug}-restored${counter > 2 ? `-${counter}` : ''}`;
+        counter++;
+      }
+      pagePayload.slug = nextSlug;
+      pagePayload.isDefault = db.pages.length === 0;
+      pagePayload.updatedAt = new Date().toISOString();
+      db.pages.unshift(pagePayload);
+      list.splice(idx, 1);
+      db.trash = list;
+      saveDb(db);
+      res.json({
+        ok: true,
+        restoredType: 'page',
+        page: pagePayload,
+        pages: db.pages,
+      });
+      return;
+    }
+
+    if (item.type === 'team-user') {
+      const userPayload = { ...(item.payload as StoredAdminUser) };
+      const users = db.adminUsers || [];
+      if (users.some((u) => u.email.toLowerCase() === userPayload.email.toLowerCase())) {
+        res.status(409).json({
+          error: 'এই ইমেইল দিয়ে আগেই একটি অ্যাক্টিভ বা পেন্ডিং অ্যাকাউন্ট রয়েছে।',
+        });
+        return;
+      }
+      db.adminUsers = [userPayload, ...users];
+      list.splice(idx, 1);
+      db.trash = list;
+      saveDb(db);
+      res.json({
+        ok: true,
+        restoredType: 'team-user',
+        user: toPublicAdminUser(userPayload),
+      });
+      return;
+    }
+
+    res.status(400).json({ error: 'Unknown trash item type.' });
+  });
+
+  // Admin: Permanently Delete Single Trash Item
+  app.delete('/api/admin/trash/:id', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const db = loadDb();
+    const list = db.trash || [];
+    const idx = list.findIndex((item) => item.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Trash item not found.' });
+      return;
+    }
+    const item = list[idx];
+    if (!canAccessTrashType(req.adminSession!.role, item.type)) {
+      res.status(403).json({ error: 'Permission denied.' });
+      return;
+    }
+    list.splice(idx, 1);
+    db.trash = list;
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
+  // Admin: Update Plugin Settings (Owner only)
+  app.put('/api/admin/plugins', requireAdmin, requireOwner, (req, res) => {
+    const db = loadDb();
+    const incoming = req.body as Partial<PluginSettings>;
+
+    if (incoming.telegram) {
+      const nextToken = incoming.telegram.botToken?.trim();
+      const shouldUpdateToken =
+        nextToken !== undefined &&
+        nextToken !== '' &&
+        !nextToken.includes('••••');
+      db.plugins.telegram = {
+        ...db.plugins.telegram,
+        enabled: Boolean(incoming.telegram.enabled),
+        chatId: String(incoming.telegram.chatId ?? db.plugins.telegram.chatId).trim(),
+        customTemplate: String(
+          incoming.telegram.customTemplate ?? db.plugins.telegram.customTemplate
+        ),
+        notifyOnStatusChange: Boolean(incoming.telegram.notifyOnStatusChange),
+        botToken: shouldUpdateToken
+          ? nextToken
+          : db.plugins.telegram.botToken || '',
+      };
+    }
+
+    if (incoming.duplicateGuard) {
+      db.plugins.duplicateGuard = {
+        ...db.plugins.duplicateGuard,
+        ...incoming.duplicateGuard,
+        cooldownHours: Math.max(1, Number(incoming.duplicateGuard.cooldownHours) || 24),
+        blockedPhones: Array.isArray(incoming.duplicateGuard.blockedPhones)
+          ? incoming.duplicateGuard.blockedPhones.map((p) => p.trim()).filter(Boolean)
+          : db.plugins.duplicateGuard.blockedPhones,
+      };
+    }
+
+    if (incoming.pixelTracking) {
+      db.plugins.pixelTracking = {
+        ...db.plugins.pixelTracking,
+        ...incoming.pixelTracking,
+      };
+    }
+
+    if (incoming.bdPhoneValidator) {
+      db.plugins.bdPhoneValidator = {
+        ...db.plugins.bdPhoneValidator,
+        ...incoming.bdPhoneValidator,
+      };
+    }
+
+    if (incoming.whatsappConfirm) {
+      db.plugins.whatsappConfirm = {
+        ...db.plugins.whatsappConfirm,
+        ...incoming.whatsappConfirm,
+      };
+    }
+
+    if (incoming.stickyOrderBar) {
+      db.plugins.stickyOrderBar = {
+        ...db.plugins.stickyOrderBar,
+        ...incoming.stickyOrderBar,
+      };
+    }
+
+    saveDb(db);
+    res.json({ plugins: sanitizePluginsForAdmin(db.plugins) });
+  });
+
+  // Admin: Send Real Telegram Test Notification (Owner only)
+  app.post('/api/admin/plugins/telegram/test', requireAdmin, requireOwner, async (req, res) => {
+    const db = loadDb();
+    const overrideToken = String(req.body?.botToken || '').trim();
+    const overrideChatId = String(req.body?.chatId || '').trim();
+
+    const tempPlugins: PluginSettings = {
+      ...db.plugins,
+      telegram: {
+        ...db.plugins.telegram,
+        botToken:
+          overrideToken && !overrideToken.includes('••••')
+            ? overrideToken
+            : db.plugins.telegram.botToken,
+        chatId: overrideChatId || db.plugins.telegram.chatId,
+      },
+    };
+
+    const result = await dispatchTelegramNotification(
+      tempPlugins,
+      `✅ *Telegram Bot Connected!*\nআপনার স্টোর থেকে এখন থেকে প্রতিটি নতুন অর্ডারের রিসিট সরাসরি এখানে চলে আসবে।\nসময়: ${new Date().toLocaleString('en-GB')}`
+    );
+
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, message: 'Test notification sent to Telegram!' });
+  });
+
+  // Admin: Secure Image Upload
+  app.post('/api/admin/upload', requireAdmin, requirePageEditor, (req, res) => {
+    const dataUrl = String(req.body?.dataUrl || '');
+    const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(
+      dataUrl
+    );
+    if (!match) {
+      res.status(400).json({ error: 'Only PNG, JPG, and WEBP images are supported.' });
+      return;
+    }
+    const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+    const buffer = Buffer.from(match[2], 'base64');
+    if (isServerlessRuntime()) {
+      if (buffer.length > 4 * 1024 * 1024) {
+        res.status(400).json({ error: 'Image file size must be under 4MB on serverless hosting.' });
+        return;
+      }
+      res.status(201).json({ url: dataUrl });
+      return;
+    }
+    if (buffer.length > 12 * 1024 * 1024) {
+      res.status(400).json({ error: 'Image file size must be under 12MB.' });
+      return;
+    }
+    const filename = `img-${crypto.randomUUID()}.${ext}`;
+    const targetPath = path.resolve(UPLOADS_DIR, filename);
+    if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid upload path.' });
+      return;
+    }
+    ensureUploadsDir();
+    fs.writeFileSync(targetPath, buffer);
+    res.status(201).json({ url: `/uploads/${filename}` });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    const apiErr = err as { type?: string; status?: number };
+    if (apiErr?.type === 'entity.too.large' || apiErr?.status === 413) {
+      res.status(413).json({
+        error: 'ফাইল বা তথ্যের সাইজ অনেক বড় হয়েছে (সর্বোচ্চ ২৫ এমবি)। দয়া করে ছোট সাইজের ফাইল আপলোড করুন।',
+      });
+      return;
+    }
+    if (apiErr?.type === 'entity.parse.failed' && req.path.startsWith('/api/')) {
+      res.status(400).json({ error: 'অবৈধ JSON রিকোয়েস্ট ফরম্যাট।' });
+      return;
+    }
+    next(err);
+  });
+
+  return app;
+}
