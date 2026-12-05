@@ -297,6 +297,23 @@ export function createDefaultPlugins(): PluginSettings {
       customTemplate:
         '🛒 *নতুন অর্ডার এসেছে!* (#{orderId})\n🕒 সময়: {orderDate}\n\n📦 *অর্ডার সামারি (প্যাকিং লিস্ট):*\n• ব্র্যান্ড: {brandName}\n• পণ্য: {product} ({unitPrice}৳)\n• SKU: {sku}\n• পরিমাণ: {quantity} টি\n• অফার মূল্য: {subtotal}৳ (ডিসকাউন্ট: {discount}৳)\n• ডেলিভারি চার্জ: {shipping}\n• *সর্বমোট বিল: {total}৳*\n• পেমেন্ট: {paymentMethod}\n\n👤 *ক্রেতার তথ্য:*\n• নাম: {customerName}\n• মোবাইল: {phone}\n• ঠিকানা: {address}\n📊 অবশিষ্ট স্টক: {remainingStock} টি',
       notifyOnStatusChange: false,
+      extraBots: [],
+    },
+    whatsappApi: {
+      enabled: false,
+      provider: 'callmebot',
+      adminPhone: '',
+      phoneNumberId: '',
+      accessToken: '',
+      apiKey: '',
+      webhookUrl: '',
+      templateName: '',
+      templateLanguage: 'en',
+      notifyAdminOnOrder: true,
+      notifyCustomerOnOrder: false,
+      notifyOnStatusChange: false,
+      customTemplate:
+        '🛒 নতুন অর্ডার! (#{orderId})\nব্র্যান্ড: {brandName}\nপণ্য: {product} × {quantity}\nমোট বিল: {total}৳ ({paymentMethod})\nক্রেতা: {customerName} ({phone})\nঠিকানা: {address}',
     },
     duplicateGuard: {
       enabled: true,
@@ -318,7 +335,7 @@ export function createDefaultPlugins(): PluginSettings {
       strictElevenDigits: true,
     },
     whatsappConfirm: {
-      enabled: true,
+      enabled: false,
       confirmTemplate:
         'আসসালামু আলাইকুম {customerName}, {brandName} থেকে আপনার অর্ডার #{orderId} ({product} ({unitPrice}৳) × {quantity}, মোট {total}৳) গ্রহণ করা হয়েছে। অনুগ্রহ করে অর্ডারটি কনফার্ম করুন।',
       redirectAfterOrder: false,
@@ -326,6 +343,40 @@ export function createDefaultPlugins(): PluginSettings {
     stickyOrderBar: {
       enabled: true,
       label: 'এখনই অর্ডার করুন',
+    },
+    orderConsolidator: {
+      enabled: true,
+      mergeSamePhone: true,
+      defaultStatusScope: 'pending-confirmed',
+      includeAddonsInPacking: true,
+    },
+    promoBanner: {
+      enabled: false,
+      text: '🎉 সীমিত সময়ের স্পেশাল অফার — সারা বাংলাদেশে দ্রুত হোম ডেলিভারি!',
+      bgColor: '#111827',
+      textColor: '#FFFFFF',
+      showFreeShippingProgress: true,
+    },
+    couponCode: {
+      enabled: false,
+      code: 'SAVE50',
+      discountType: 'fixed',
+      discountValue: 50,
+      minOrderAmount: 500,
+      helperText: 'কুপন কোড থাকলে এখানে ব্যবহার করুন',
+    },
+    urgencyAlerts: {
+      enabled: true,
+      lowStockThreshold: 12,
+      lowStockLabel: '⚡ স্টকে আর মাত্র {stock}টি বাকি আছে — দ্রুত অর্ডার করুন',
+      liveOrderToastEnabled: false,
+    },
+    googleSheetsExport: {
+      enabled: true,
+      defaultSpreadsheetId: '',
+      defaultSpreadsheetTitle: 'Habilux Shop Orders',
+      includeSummaryTab: true,
+      includeCourierTab: true,
     },
   };
 }
@@ -362,6 +413,9 @@ export function resolveStaticLandingFallback(
         redirectAfterOrder: defaultPlugins.whatsappConfirm.redirectAfterOrder,
       },
       stickyOrderBar: defaultPlugins.stickyOrderBar,
+      promoBanner: defaultPlugins.promoBanner,
+      couponCode: defaultPlugins.couponCode,
+      urgencyAlerts: defaultPlugins.urgencyAlerts,
     },
     highlightOffers: [],
   };

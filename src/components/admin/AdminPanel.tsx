@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Database,
   Download,
@@ -51,9 +52,15 @@ import {
   type AdminFilterState,
   createDefaultAdminFilter,
 } from '../../utils/adminFilters';
+import {
+  googleAdminSignIn,
+  googleSignOut,
+  initGoogleAdminAuthListener,
+} from '../../utils/googleWorkspaceAuth';
 import { LandingPageView } from '../LandingPageView';
 import { TransitionOverlay } from '../TransitionLoader';
 import { ConfirmActionModal } from './ConfirmActionModal';
+import { GoogleSignInButton } from './GoogleSignInButton';
 import { HighlightOffersTab } from './HighlightOffersTab';
 import { OrdersTab } from './OrdersTab';
 import { OverviewTab } from './OverviewTab';
@@ -61,7 +68,7 @@ import { PageEditorModal } from './PageEditorModal';
 import { PluginsTab } from './PluginsTab';
 import { TrashBoxTab } from './TrashBoxTab';
 
-const ADMIN_TOKEN_STORAGE_KEY = 'habilux_admin_token';
+const LEGACY_TOKEN_STORAGE_KEY = 'habilux_admin_token';
 const ADMIN_TAB_STORAGE_KEY = 'habilux_admin_active_tab';
 const ADMIN_FILTER_STORAGE_KEY = 'habilux_admin_filter';
 const ADMIN_EDITING_TARGET_KEY = 'habilux_admin_editing_target';
@@ -97,43 +104,123 @@ function writePersistedString(key: string, value: string | null): void {
 }
 
 type AdminTab = 'overview' | 'pages' | 'offers' | 'orders' | 'plugins' | 'security' | 'trash';
-type LoginGateMode = 'owner' | 'team-login' | 'team-request';
+
+type DurationPreset =
+  | 'unlimited'
+  | '15'
+  | '30'
+  | '60'
+  | '180'
+  | '360'
+  | '720'
+  | '1440'
+  | '10080'
+  | 'custom';
+
+interface DurationSelection {
+  preset: DurationPreset;
+  customValue: string;
+  customUnit: 'minutes' | 'hours' | 'days';
+}
+
+const DEFAULT_DURATION_SELECTION: DurationSelection = {
+  preset: 'unlimited',
+  customValue: '30',
+  customUnit: 'minutes',
+};
+
+function resolveDurationMinutes(sel: DurationSelection): number | null {
+  if (sel.preset === 'unlimited') return null;
+  if (sel.preset !== 'custom') {
+    const num = Number(sel.preset);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  }
+  const raw = Number(sel.customValue);
+  if (!Number.isFinite(raw) || raw <= 0) return null;
+  const multiplier =
+    sel.customUnit === 'days' ? 1440 : sel.customUnit === 'hours' ? 60 : 1;
+  return Math.min(525600, Math.max(1, Math.round(raw * multiplier)));
+}
+
+function formatRemainingAccess(expiresAt?: string | null): {
+  label: string;
+  expired: boolean;
+  isTimed: boolean;
+} {
+  if (!expiresAt) {
+    return { label: 'স্থায়ী (আজীবন)', expired: false, isTimed: false };
+  }
+  const diffMs = Date.parse(expiresAt) - Date.now();
+  if (!Number.isFinite(diffMs)) {
+    return { label: 'স্থায়ী (আজীবন)', expired: false, isTimed: false };
+  }
+  if (diffMs <= 0) {
+    return { label: 'মেয়াদ শেষ', expired: true, isTimed: true };
+  }
+  const totalMins = Math.max(1, Math.ceil(diffMs / 60_000));
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const mins = totalMins % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days} দিন`);
+  if (hours > 0) parts.push(`${hours} ঘণ্টা`);
+  if (mins > 0 && days === 0) parts.push(`${mins} মিনিট`);
+  return {
+    label: `মেয়াদ বাকি: ${parts.join(' ') || '১ মিনিট'}`,
+    expired: false,
+    isTimed: true,
+  };
+}
 
 interface AuthStatus {
   loading: boolean;
   configured: boolean;
+  ownerEmail: string;
+  ownerPasswordSet: boolean;
   envPasscodeActive: boolean;
   authenticated: boolean;
   role: AdminRole | null;
   userName: string | null;
+  email?: string | null;
   backendUnavailable?: boolean;
 }
 
 export const AdminPanel: React.FC = () => {
   const shouldReduceMotion = useReducedMotion();
-  const [authToken, setAuthToken] = useState<string>(() =>
-    readPersistedString(ADMIN_TOKEN_STORAGE_KEY)
-  );
+  // Strictly in-memory session token (never persisted to localStorage/sessionStorage)
+  const [authToken, setAuthToken] = useState<string>('');
+  const manualLogoutRef = useRef(false);
+  const autoLoginAttemptedRef = useRef(false);
   const persistAuthToken = useCallback((nextToken: string) => {
     setAuthToken(nextToken);
-    writePersistedString(ADMIN_TOKEN_STORAGE_KEY, nextToken || null);
   }, []);
   const [authStatus, setAuthStatus] = useState<AuthStatus>({
     loading: true,
-    configured: false,
+    configured: true,
+    ownerEmail: 'hsaiban523@gmail.com',
+    ownerPasswordSet: false,
     envPasscodeActive: false,
     authenticated: false,
     role: null,
     userName: null,
+    email: null,
     backendUnavailable: false,
   });
 
-  // Login / First-run setup / Team Request state
-  const [gateMode, setGateMode] = useState<LoginGateMode>('owner');
+  // Login & Team Access Request state
+  const [authMode, setAuthMode] = useState<'login' | 'request'>(() => {
+    if (typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get('request') === '1' || sp.get('tab') === 'request') {
+        return 'request';
+      }
+    }
+    return 'login';
+  });
   const [loginEmail, setLoginEmail] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
-  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
   const [reqName, setReqName] = useState('');
+  const [reqPhone, setReqPhone] = useState('');
   const [reqEmail, setReqEmail] = useState('');
   const [reqPassword, setReqPassword] = useState('');
   const [reqNote, setReqNote] = useState('');
@@ -211,9 +298,10 @@ export const AdminPanel: React.FC = () => {
     useState<LandingPage | null>(null);
   const [pageActionBusyId, setPageActionBusyId] = useState<string | null>(null);
 
-  // Security password change & Team creation state (Owner-only)
+  // Security password setup/change & Team creation state (Owner-only)
   const [currentPwd, setCurrentPwd] = useState('');
   const [nextPwd, setNextPwd] = useState('');
+  const [confirmNextPwd, setConfirmNextPwd] = useState('');
   const [pwdMessage, setPwdMessage] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -221,9 +309,24 @@ export const AdminPanel: React.FC = () => {
   const [changingPwd, setChangingPwd] = useState(false);
 
   const [newTeamName, setNewTeamName] = useState('');
+  const [newTeamPhone, setNewTeamPhone] = useState('');
   const [newTeamEmail, setNewTeamEmail] = useState('');
   const [newTeamPassword, setNewTeamPassword] = useState('');
   const [newTeamRole, setNewTeamRole] = useState<'admin' | 'co-admin' | 'order-manager'>('co-admin');
+  const [newTeamDuration, setNewTeamDuration] = useState<DurationSelection>(
+    DEFAULT_DURATION_SELECTION
+  );
+  const [approvalRoles, setApprovalRoles] = useState<
+    Record<string, 'admin' | 'co-admin' | 'order-manager'>
+  >({});
+  const [approvalDurations, setApprovalDurations] = useState<
+    Record<string, DurationSelection>
+  >({});
+  const [editingDurationUserId, setEditingDurationUserId] = useState<string | null>(null);
+  const [editDurationDraft, setEditDurationDraft] = useState<DurationSelection>(
+    DEFAULT_DURATION_SELECTION
+  );
+  const [copiedRequestLink, setCopiedRequestLink] = useState(false);
   const [teamMessage, setTeamMessage] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -285,11 +388,14 @@ export const AdminPanel: React.FC = () => {
       }
       setAuthStatus({
         loading: false,
-        configured: Boolean(data.configured),
+        configured: Boolean(data.configured ?? true),
+        ownerEmail: data.ownerEmail || 'hsaiban523@gmail.com',
+        ownerPasswordSet: Boolean(data.ownerPasswordSet),
         envPasscodeActive: Boolean(data.envPasscodeActive),
         authenticated: Boolean(data.authenticated),
         role: data.role || null,
         userName: data.userName || null,
+        email: data.email || null,
         backendUnavailable: false,
       });
     } catch {
@@ -317,6 +423,7 @@ export const AdminPanel: React.FC = () => {
           authenticated: false,
           role: null,
           userName: null,
+          email: null,
         }));
         return;
       }
@@ -332,8 +439,51 @@ export const AdminPanel: React.FC = () => {
   }, [persistAuthToken]);
 
   useEffect(() => {
+    // Ensure any legacy stored bearer token in localStorage/sessionStorage is scrubbed
+    writePersistedString(LEGACY_TOKEN_STORAGE_KEY, null);
+  }, []);
+
+  useEffect(() => {
     checkAuthStatus(authToken);
   }, [checkAuthStatus, authToken]);
+
+  // Restore verified Gmail session smoothly into memory across page reloads
+  useEffect(() => {
+    const unsub = initGoogleAdminAuthListener(async (info) => {
+      if (!info || authToken || manualLogoutRef.current || autoLoginAttemptedRef.current) {
+        return;
+      }
+      autoLoginAttemptedRef.current = true;
+      try {
+        const res = await fetch('/api/admin/login/google', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken: info.idToken }),
+        });
+        if (!res.ok) {
+          if (res.status === 403) {
+            await googleSignOut().catch(() => undefined);
+          }
+          return;
+        }
+        const data = await res.json();
+        if (data.token) {
+          persistAuthToken(data.token);
+          setAuthStatus((prev) => ({
+            ...prev,
+            loading: false,
+            authenticated: true,
+            role: data.role || 'owner',
+            userName: data.userName || info.user.displayName,
+            email: data.email || info.user.email,
+          }));
+        }
+      } catch {
+        // Ignore silent restore errors; user can click Sign in with Google
+      }
+    });
+    return unsub;
+  }, [authToken, persistAuthToken]);
 
   useEffect(() => {
     if (authToken && authStatus.authenticated) {
@@ -341,42 +491,39 @@ export const AdminPanel: React.FC = () => {
     }
   }, [authToken, authStatus.authenticated, loadDashboard]);
 
-  const handleFirstRunSetup = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleGoogleAdminLogin = async () => {
     setAuthError('');
     setAuthSuccess('');
-    if (passwordInput.length < 6) {
-      setAuthError('অ্যাডমিন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
-      return;
-    }
-    if (passwordInput !== confirmPasswordInput) {
-      setAuthError('দুটি পাসওয়ার্ড মিলছে না।');
-      return;
-    }
     setAuthSubmitting(true);
+    manualLogoutRef.current = false;
     try {
-      const res = await fetch('/api/admin/setup', {
+      const { user, idToken } = await googleAdminSignIn();
+      const res = await fetch('/api/admin/login/google', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: passwordInput }),
+        body: JSON.stringify({ idToken }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setAuthError(data.error || 'Setup failed.');
+        await googleSignOut().catch(() => undefined);
+        setAuthError(
+          data.error ||
+            `এই জিমেইল (${user.email}) ওনার অ্যাডমিন প্যানেলে অনুমোদিত নয়।`
+        );
         return;
       }
       persistAuthToken(data.token);
       setAuthStatus((prev) => ({
         ...prev,
-        configured: true,
         authenticated: true,
         role: data.role || 'owner',
-        userName: data.userName || 'Store Owner',
+        userName: data.userName || user.displayName || 'Store Owner',
+        email: data.email || user.email,
       }));
-      setPasswordInput('');
-      setConfirmPasswordInput('');
-    } catch {
-      setAuthError('Network error during admin setup.');
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Google দিয়ে সাইন ইন করা যায়নি।'
+      );
     } finally {
       setAuthSubmitting(false);
     }
@@ -386,8 +533,8 @@ export const AdminPanel: React.FC = () => {
     e.preventDefault();
     setAuthError('');
     setAuthSuccess('');
-    if (gateMode === 'team-login' && !loginEmail.trim()) {
-      setAuthError('আপনার ইমেইল বা ইউজারনেম দিন।');
+    if (!loginEmail.trim()) {
+      setAuthError('আপনার জিমেইল দিন।');
       return;
     }
     if (!passwordInput) {
@@ -395,19 +542,19 @@ export const AdminPanel: React.FC = () => {
       return;
     }
     setAuthSubmitting(true);
+    manualLogoutRef.current = false;
     try {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          gateMode === 'team-login'
-            ? { email: loginEmail.trim(), password: passwordInput }
-            : { password: passwordInput }
-        ),
+        body: JSON.stringify({
+          email: loginEmail.trim(),
+          password: passwordInput,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setAuthError(data.error || 'Invalid credentials.');
+        setAuthError(data.error || 'জিমেইল অথবা পাসওয়ার্ড সঠিক নয়।');
         return;
       }
       persistAuthToken(data.token);
@@ -416,20 +563,37 @@ export const AdminPanel: React.FC = () => {
         authenticated: true,
         role: data.role || 'owner',
         userName: data.userName || 'Store Owner',
+        email: data.email || loginEmail.trim(),
       }));
       setPasswordInput('');
       setLoginEmail('');
     } catch {
-      setAuthError('Network error signing in.');
+      setAuthError('নেটওয়ার্ক সমস্যার কারণে সাইন ইন করা যায়নি।');
     } finally {
       setAuthSubmitting(false);
     }
   };
 
-  const handleRequestTeamAccess = async (e: React.FormEvent) => {
+  const handleAccessRequestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
     setAuthSuccess('');
+    if (reqName.trim().length < 2) {
+      setAuthError('আপনার সঠিক নাম লিখুন।');
+      return;
+    }
+    if (reqPhone.trim().length < 6) {
+      setAuthError('সঠিক মোবাইল নাম্বার দিন।');
+      return;
+    }
+    if (!reqEmail.trim()) {
+      setAuthError('আপনার জিমেইল অ্যাড্রেস দিন।');
+      return;
+    }
+    if (reqPassword.length < 6) {
+      setAuthError('পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
+      return;
+    }
     setAuthSubmitting(true);
     try {
       const res = await fetch('/api/admin/team/request', {
@@ -437,6 +601,7 @@ export const AdminPanel: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: reqName.trim(),
+          phone: reqPhone.trim(),
           email: reqEmail.trim(),
           password: reqPassword,
           note: reqNote.trim(),
@@ -444,19 +609,21 @@ export const AdminPanel: React.FC = () => {
       });
       const data = await res.json();
       if (!res.ok) {
-        setAuthError(data.error || 'রিকোয়েস্ট পাঠানো যায়নি।');
+        setAuthError(data.error || 'অ্যাক্সেস রিকোয়েস্ট পাঠানো যায়নি।');
         return;
       }
-      setAuthSuccess(
-        data.message ||
-          'রিকোয়েস্ট পাঠানো হয়েছে। ওনার অ্যাপ্রুভ করলে ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করতে পারবেন।'
-      );
       setReqName('');
+      setReqPhone('');
       setReqEmail('');
       setReqPassword('');
       setReqNote('');
+      setAuthSuccess(
+        data.message ||
+          'আপনার অ্যাক্সেস রিকোয়েস্ট ওনারের কাছে পাঠানো হয়েছে! অনুমোদন হলে লগইন করতে পারবেন।'
+      );
+      setAuthMode('login');
     } catch {
-      setAuthError('Network error sending request.');
+      setAuthError('নেটওয়ার্ক সমস্যার কারণে রিকোয়েস্ট পাঠানো যায়নি।');
     } finally {
       setAuthSubmitting(false);
     }
@@ -464,13 +631,15 @@ export const AdminPanel: React.FC = () => {
 
   const handleLogout = async () => {
     setActionBusy(true);
+    manualLogoutRef.current = true;
     try {
       if (authToken) {
         await fetch('/api/admin/logout', {
           method: 'POST',
           headers: { Authorization: `Bearer ${authToken}` },
-        });
+        }).catch(() => undefined);
       }
+      await googleSignOut().catch(() => undefined);
       persistAuthToken('');
       setEditingPage(null);
       setDashboard(null);
@@ -480,6 +649,7 @@ export const AdminPanel: React.FC = () => {
         authenticated: false,
         role: null,
         userName: null,
+        email: null,
       }));
     } finally {
       setActionBusy(false);
@@ -784,6 +954,15 @@ export const AdminPanel: React.FC = () => {
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPwdMessage(null);
+    const isFirstTimeSetup = !dashboard?.ownerPasswordSet;
+    if (nextPwd.length < 6) {
+      setPwdMessage({ type: 'error', text: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+      return;
+    }
+    if (isFirstTimeSetup && nextPwd !== confirmNextPwd) {
+      setPwdMessage({ type: 'error', text: 'দুটি পাসওয়ার্ড মিলছে না।' });
+      return;
+    }
     setChangingPwd(true);
     try {
       const res = await fetch('/api/admin/change-password', {
@@ -799,14 +978,55 @@ export const AdminPanel: React.FC = () => {
       });
       const data = await res.json();
       if (!res.ok) {
-        setPwdMessage({ type: 'error', text: data.error || 'Failed to update password.' });
+        setPwdMessage({ type: 'error', text: data.error || 'পাসওয়ার্ড সেভ করা যায়নি।' });
         return;
       }
       setCurrentPwd('');
       setNextPwd('');
-      setPwdMessage({ type: 'success', text: 'Admin password updated successfully.' });
+      setConfirmNextPwd('');
+      setDashboard((prev) => (prev ? { ...prev, ownerPasswordSet: true } : prev));
+      setAuthStatus((prev) => ({ ...prev, ownerPasswordSet: true }));
+      setPwdMessage({
+        type: 'success',
+        text: isFirstTimeSetup
+          ? 'ওনার ম্যানুয়াল পাসওয়ার্ড সেট হয়েছে! এখন জিমেইল ও পাসওয়ার্ড দিয়েও লগইন করতে পারবেন।'
+          : 'ওনার ম্যানুয়াল পাসওয়ার্ড সফলভাবে আপডেট হয়েছে।',
+      });
     } catch {
-      setPwdMessage({ type: 'error', text: 'Network error updating password.' });
+      setPwdMessage({ type: 'error', text: 'নেটওয়ার্ক সমস্যার কারণে পাসওয়ার্ড আপডেট হয়নি।' });
+    } finally {
+      setChangingPwd(false);
+    }
+  };
+
+  const handleClearManualPassword = async () => {
+    setPwdMessage(null);
+    setChangingPwd(true);
+    try {
+      const res = await fetch('/api/admin/change-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ clearManualPassword: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setPwdMessage({ type: 'error', text: data.error || 'বন্ধ করা যায়নি।' });
+        return;
+      }
+      setCurrentPwd('');
+      setNextPwd('');
+      setConfirmNextPwd('');
+      setDashboard((prev) => (prev ? { ...prev, ownerPasswordSet: false } : prev));
+      setAuthStatus((prev) => ({ ...prev, ownerPasswordSet: false }));
+      setPwdMessage({
+        type: 'success',
+        text: 'ম্যানুয়াল পাসওয়ার্ড বন্ধ করা হয়েছে। এখন শুধু ওনার Gmail দিয়ে লগইন চালু থাকবে।',
+      });
+    } catch {
+      setPwdMessage({ type: 'error', text: 'নেটওয়ার্ক সমস্যা হয়েছে।' });
     } finally {
       setChangingPwd(false);
     }
@@ -815,6 +1035,11 @@ export const AdminPanel: React.FC = () => {
   const handleAddTeamUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setTeamMessage(null);
+    const mins = resolveDurationMinutes(newTeamDuration);
+    if (newTeamDuration.preset === 'custom' && mins === null) {
+      setTeamMessage({ type: 'error', text: 'কাস্টম মেয়াদের জন্য সঠিক সংখ্যা লিখুন।' });
+      return;
+    }
     setTeamSubmitting(true);
     try {
       const res = await fetch('/api/admin/team/users', {
@@ -825,9 +1050,11 @@ export const AdminPanel: React.FC = () => {
         },
         body: JSON.stringify({
           name: newTeamName.trim(),
+          phone: newTeamPhone.trim(),
           email: newTeamEmail.trim(),
           password: newTeamPassword,
           role: newTeamRole,
+          durationMinutes: mins,
         }),
       });
       const data = await res.json();
@@ -844,11 +1071,13 @@ export const AdminPanel: React.FC = () => {
           : prev
       );
       setNewTeamName('');
+      setNewTeamPhone('');
       setNewTeamEmail('');
       setNewTeamPassword('');
+      setNewTeamDuration(DEFAULT_DURATION_SELECTION);
       setTeamMessage({
         type: 'success',
-        text: `${data.user.name}-কে স্থায়ীভাবে অ্যাডমিন অ্যাক্সেস দেওয়া হয়েছে! রিফ্রেশ করলেও এটি সেভ থাকবে।`,
+        text: `${data.user.name}-কে অ্যাডমিন অ্যাক্সেস দেওয়া হয়েছে!`,
       });
       if (authToken) {
         void loadDashboard(authToken, true);
@@ -865,7 +1094,12 @@ export const AdminPanel: React.FC = () => {
 
   const handleUpdateTeamUser = async (
     id: string,
-    patch: { status?: AdminUser['status']; role?: AdminUser['role'] }
+    patch: {
+      status?: AdminUser['status'];
+      role?: AdminUser['role'];
+      durationMinutes?: number | null;
+      unlimited?: boolean;
+    }
   ) => {
     setActionBusy(true);
     setTeamMessage(null);
@@ -903,6 +1137,51 @@ export const AdminPanel: React.FC = () => {
       setTeamMessage({
         type: 'error',
         text: 'নেটওয়ার্ক সমস্যার কারণে আপডেট করা যায়নি।',
+      });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleRejectTeamRequest = async (user: AdminUser) => {
+    setActionBusy(true);
+    setTeamMessage(null);
+    try {
+      const res = await fetch(`/api/admin/team/users/${user.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ action: 'reject' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setTeamMessage({
+          type: 'error',
+          text: data.error || 'রিকোয়েস্ট রিজেক্ট করা যায়নি।',
+        });
+        return;
+      }
+      setDashboard((prev) =>
+        prev
+          ? {
+              ...prev,
+              adminUsers: (prev.adminUsers || []).filter((u) => u.id !== user.id),
+            }
+          : prev
+      );
+      setTeamMessage({
+        type: 'success',
+        text: `“${user.name}”-এর অ্যাক্সেস রিকোয়েস্ট রিজেক্ট করা হয়েছে।`,
+      });
+      if (authToken) {
+        void loadDashboard(authToken, true);
+      }
+    } catch {
+      setTeamMessage({
+        type: 'error',
+        text: 'নেটওয়ার্ক সমস্যার কারণে রিজেক্ট করা যায়নি।',
       });
     } finally {
       setActionBusy(false);
@@ -1079,8 +1358,13 @@ export const AdminPanel: React.FC = () => {
       setResetError('কমপক্ষে একটি রিসেট অপশন সিলেক্ট করুন।');
       return;
     }
-    if (!resetPasswordInput.trim()) {
+    const requiresPwd = Boolean(dashboard?.ownerPasswordSet);
+    if (requiresPwd && !resetPasswordInput.trim()) {
       setResetError('নিরাপত্তার জন্য বর্তমান ওনার পাসওয়ার্ড দিন।');
+      return;
+    }
+    if (!requiresPwd && resetPasswordInput.trim().toUpperCase() !== 'RESET') {
+      setResetError('নিশ্চিত করতে বক্সে ইংরেজিতে RESET লিখুন।');
       return;
     }
 
@@ -1095,7 +1379,8 @@ export const AdminPanel: React.FC = () => {
         body: JSON.stringify({
           scope: 'admin-selective',
           targets: adminResetTargets,
-          password: resetPasswordInput,
+          password: requiresPwd ? resetPasswordInput : undefined,
+          confirmPhrase: !requiresPwd ? resetPasswordInput.trim() : undefined,
         }),
       });
       const data = await res.json();
@@ -1106,26 +1391,6 @@ export const AdminPanel: React.FC = () => {
 
       setAdminResetModalOpen(false);
       setResetPasswordInput('');
-
-      if (data.loggedOut) {
-        persistAuthToken('');
-        setEditingPage(null);
-        setDashboard(null);
-        setAdminFilter(createDefaultAdminFilter());
-        setActiveTab('overview');
-        setAuthStatus((prev) => ({
-          ...prev,
-          configured: false,
-          authenticated: false,
-          role: null,
-          userName: null,
-        }));
-        setAuthSuccess(
-          data.message ||
-            'নির্বাচিত অংশ রিসেট হয়েছে। এখন নতুন ওনার পাসওয়ার্ড সেট করুন।'
-        );
-        return;
-      }
 
       if (data.dashboard) {
         setDashboard(data.dashboard as AdminDashboardPayload);
@@ -1150,8 +1415,13 @@ export const AdminPanel: React.FC = () => {
       setResetError('রিসেট করার জন্য একটি ল্যান্ডিং পেজ সিলেক্ট করুন।');
       return;
     }
-    if (!resetPasswordInput.trim()) {
+    const requiresPwd = Boolean(dashboard?.ownerPasswordSet);
+    if (requiresPwd && !resetPasswordInput.trim()) {
       setResetError('নিরাপত্তার জন্য বর্তমান ওনার পাসওয়ার্ড দিন।');
+      return;
+    }
+    if (!requiresPwd && resetPasswordInput.trim().toUpperCase() !== 'RESET') {
+      setResetError('নিশ্চিত করতে বক্সে ইংরেজিতে RESET লিখুন।');
       return;
     }
 
@@ -1167,7 +1437,8 @@ export const AdminPanel: React.FC = () => {
           scope: 'landing-pages',
           pageMode: pageResetMode,
           pageId: pageResetTargetId,
-          password: resetPasswordInput,
+          password: requiresPwd ? resetPasswordInput : undefined,
+          confirmPhrase: !requiresPwd ? resetPasswordInput.trim() : undefined,
         }),
       });
       const data = await res.json();
@@ -1313,7 +1584,7 @@ export const AdminPanel: React.FC = () => {
     );
   }
 
-  // Unauthenticated: First-Run Setup OR Sign In Gate (Owner + Team Login + Access Request)
+  // Unauthenticated: Verified Google Gmail Sign-In + Manual Gmail & Password Login
   if (!authToken || !authStatus.authenticated) {
     return (
       <div className="min-h-screen bg-neutral-100 flex items-center justify-center p-4 font-bengali">
@@ -1323,69 +1594,12 @@ export const AdminPanel: React.FC = () => {
               <Lock className="w-5 h-5" />
             </div>
             <h1 className="text-xl font-bold text-neutral-900">
-              {authStatus.configured
-                ? 'Habilux Shop Admin Studio'
-                : 'Claim Owner Admin Access'}
+              ওনার ও অ্যাডমিন প্যানেল লগইন
             </h1>
             <p className="text-xs sm:text-sm text-neutral-500 leading-relaxed">
-              {authStatus.configured
-                ? 'এটি একটি গোপন অ্যাডমিন প্যানেল। পাবলিক ল্যান্ডিং পেজের ক্রেতারা এটি দেখতে পাবে না।'
-                : 'প্রথমবার সেটআপ: আপনার অ্যাডমিন প্যানেল সুরক্ষিত রাখতে একটি গোপন ওনার পাসওয়ার্ড সেট করুন।'}
+              অনুমোদিত ওনার জিমেইল অথবা টিম জিমেইল দিয়ে নিরাপদে প্রবেশ করুন।
             </p>
           </div>
-
-          {authStatus.configured && (
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-neutral-100 text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => {
-                  if (gateMode === 'owner') return;
-                  setGateMode('owner');
-                  setAuthError('');
-                  setAuthSuccess('');
-                }}
-                className={`py-2 px-2 rounded-lg transition-colors cursor-pointer ${
-                  gateMode === 'owner'
-                    ? 'bg-white text-neutral-900 shadow-xs'
-                    : 'text-neutral-600 hover:text-neutral-900'
-                }`}
-              >
-                ওনার লগইন
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (gateMode === 'team-login') return;
-                  setGateMode('team-login');
-                  setAuthError('');
-                  setAuthSuccess('');
-                }}
-                className={`py-2 px-2 rounded-lg transition-colors cursor-pointer ${
-                  gateMode === 'team-login'
-                    ? 'bg-white text-neutral-900 shadow-xs'
-                    : 'text-neutral-600 hover:text-neutral-900'
-                }`}
-              >
-                টিম লগইন
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (gateMode === 'team-request') return;
-                  setGateMode('team-request');
-                  setAuthError('');
-                  setAuthSuccess('');
-                }}
-                className={`py-2 px-2 rounded-lg transition-colors cursor-pointer ${
-                  gateMode === 'team-request'
-                    ? 'bg-white text-neutral-900 shadow-xs'
-                    : 'text-neutral-600 hover:text-neutral-900'
-                }`}
-              >
-                অ্যাক্সেস চাই
-              </button>
-            </div>
-          )}
 
           {authError && (
             <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs sm:text-sm text-red-700 font-medium">
@@ -1418,153 +1632,190 @@ export const AdminPanel: React.FC = () => {
                 পুনরায় যাচাই করুন
               </button>
             </div>
-          ) : !authStatus.configured ? (
-            <form onSubmit={handleFirstRunSetup} className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-neutral-700">
-                  নতুন ওনার পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)
-                </label>
-                <input
-                  type="password"
-                  autoFocus
-                  required
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="শক্তিশালী পাসওয়ার্ড লিখুন"
-                  className="w-full rounded-xl border border-neutral-300 px-4 py-2.5 text-sm"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-neutral-700">
-                  পাসওয়ার্ড আবার লিখুন
-                </label>
-                <input
-                  type="password"
-                  required
-                  value={confirmPasswordInput}
-                  onChange={(e) => setConfirmPasswordInput(e.target.value)}
-                  placeholder="পাসওয়ার্ড নিশ্চিত করুন"
-                  className="w-full rounded-xl border border-neutral-300 px-4 py-2.5 text-sm"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={authSubmitting}
-                className="w-full py-2.5 px-4 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-              >
-                {authSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>
-                  {authSubmitting ? 'সেটআপ হচ্ছে...' : 'পাসওয়ার্ড সেট করে প্রবেশ করুন'}
-                </span>
-              </button>
-            </form>
-          ) : gateMode === 'team-request' ? (
-            <form onSubmit={handleRequestTeamAccess} className="space-y-3.5">
-              <div className="space-y-1">
-                <label className="block text-xs font-semibold text-neutral-700">
-                  আপনার নাম
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={reqName}
-                  onChange={(e) => setReqName(e.target.value)}
-                  placeholder="যেমন: তানভীর ইসলাম"
-                  className="w-full rounded-xl border border-neutral-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-semibold text-neutral-700">
-                  আপনার জিমেইল / ইউজারনেম
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={reqEmail}
-                  onChange={(e) => setReqEmail(e.target.value)}
-                  placeholder="example@gmail.com"
-                  className="w-full rounded-xl border border-neutral-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-semibold text-neutral-700">
-                  আপনার লগইন পাসওয়ার্ড সেট করুন (কমপক্ষে ৬ অক্ষর)
-                </label>
-                <input
-                  type="password"
-                  required
-                  value={reqPassword}
-                  onChange={(e) => setReqPassword(e.target.value)}
-                  placeholder="অ্যাপ্রুভ হলে এই পাসওয়ার্ড দিয়ে ঢুকবেন"
-                  className="w-full rounded-xl border border-neutral-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-semibold text-neutral-700">
-                  পরিচয় / নোট (ঐচ্ছিক)
-                </label>
-                <input
-                  type="text"
-                  value={reqNote}
-                  onChange={(e) => setReqNote(e.target.value)}
-                  placeholder="যেমন: অর্ডার মডারেটর / অ্যাড ম্যানেজার"
-                  className="w-full rounded-xl border border-neutral-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={authSubmitting}
-                className="w-full py-2.5 px-4 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-              >
-                {authSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>
-                  {authSubmitting ? 'পাঠানো হচ্ছে...' : 'অ্যাক্সেস রিকোয়েস্ট পাঠান'}
-                </span>
-              </button>
-            </form>
           ) : (
-            <form onSubmit={handleLogin} className="space-y-4">
-              {gateMode === 'team-login' && (
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-neutral-700">
-                    জিমেইল / ইউজারনেম
-                  </label>
-                  <input
-                    type="text"
-                    autoFocus
-                    required
-                    value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
-                    placeholder="example@gmail.com"
-                    className="w-full rounded-xl border border-neutral-300 px-4 py-2.5 text-sm"
-                  />
-                </div>
-              )}
-              <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-neutral-700">
-                  {gateMode === 'team-login' ? 'টিম পাসওয়ার্ড' : 'ওনার পাসওয়ার্ড'}
-                </label>
-                <input
-                  type="password"
-                  autoFocus={gateMode === 'owner'}
-                  required
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="পাসওয়ার্ড লিখুন"
-                  className="w-full rounded-xl border border-neutral-300 px-4 py-2.5 text-sm"
-                />
+            <div className="space-y-4">
+              {/* Switcher between Login & Team Access Request */}
+              <div className="grid grid-cols-2 rounded-xl bg-neutral-100 p-1 text-xs font-bold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setAuthError('');
+                  }}
+                  className={`py-2 rounded-lg transition-colors cursor-pointer ${
+                    authMode === 'login'
+                      ? 'bg-white text-neutral-900 shadow-xs'
+                      : 'text-neutral-500 hover:text-neutral-800'
+                  }`}
+                >
+                  অ্যাডমিন লগইন
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('request');
+                    setAuthError('');
+                    setAuthSuccess('');
+                  }}
+                  className={`py-2 rounded-lg transition-colors cursor-pointer ${
+                    authMode === 'request'
+                      ? 'bg-white text-neutral-900 shadow-xs'
+                      : 'text-neutral-500 hover:text-neutral-800'
+                  }`}
+                >
+                  অ্যাক্সেস রিকোয়েস্ট
+                </button>
               </div>
-              <button
-                type="submit"
-                disabled={authSubmitting}
-                className="w-full py-2.5 px-4 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-              >
-                {authSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>
-                  {authSubmitting ? 'যাচাই হচ্ছে...' : 'অ্যাডমিন প্যানেলে প্রবেশ করুন'}
-                </span>
-              </button>
-            </form>
+
+              {authMode === 'login' ? (
+                <div className="space-y-4">
+                  {/* Option 1: Official Google (Gmail) Sign-In */}
+                  <div className="space-y-2">
+                    <GoogleSignInButton
+                      onClick={() => void handleGoogleAdminLogin()}
+                      loading={authSubmitting}
+                      label="Sign in with Google (Gmail)"
+                      fullWidth
+                    />
+                    <p className="text-[11px] text-center text-neutral-500">
+                      অনুমোদিত ওনার বা টিম জিমেইল দিয়ে ১ ক্লিকে প্রবেশ করুন
+                    </p>
+                  </div>
+
+                  <div className="relative flex items-center py-0.5">
+                    <div className="flex-grow border-t border-neutral-200" />
+                    <span className="shrink mx-3 text-[11px] font-semibold text-neutral-400">
+                      অথবা ম্যানুয়ালি লগইন করুন
+                    </span>
+                    <div className="flex-grow border-t border-neutral-200" />
+                  </div>
+
+                  {/* Option 2: Manual Gmail + Password Login */}
+                  <form onSubmit={handleLogin} className="space-y-3.5">
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-semibold text-neutral-700">
+                        জিমেইল অ্যাড্রেস
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        value={loginEmail}
+                        onChange={(e) => setLoginEmail(e.target.value)}
+                        placeholder="example@gmail.com"
+                        className="w-full rounded-xl border border-neutral-300 px-4 py-2.5 text-sm"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-semibold text-neutral-700">
+                        পাসওয়ার্ড
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        value={passwordInput}
+                        onChange={(e) => setPasswordInput(e.target.value)}
+                        placeholder="পাসওয়ার্ড লিখুন"
+                        className="w-full rounded-xl border border-neutral-300 px-4 py-2.5 text-sm"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={authSubmitting}
+                      className="w-full py-2.5 px-4 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                    >
+                      {authSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>
+                        {authSubmitting ? 'যাচাই হচ্ছে...' : 'জিমেইল ও পাসওয়ার্ড দিয়ে প্রবেশ'}
+                      </span>
+                    </button>
+                  </form>
+                </div>
+              ) : (
+                <form onSubmit={handleAccessRequestSubmit} className="space-y-3">
+                  <p className="text-xs text-neutral-600 leading-relaxed">
+                    টিম মেম্বার হিসেবে প্যানেলে যুক্ত হতে আপনার তথ্য দিন। ওনার এক্সেপ্ট করলে আপনি লগইন করতে পারবেন।
+                  </p>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-neutral-700">
+                      আপনার নাম
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={reqName}
+                      onChange={(e) => setReqName(e.target.value)}
+                      placeholder="পুরো নাম লিখুন"
+                      className="w-full rounded-xl border border-neutral-300 px-3.5 py-2 text-sm"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-neutral-700">
+                      মোবাইল নাম্বার
+                    </label>
+                    <input
+                      type="tel"
+                      required
+                      value={reqPhone}
+                      onChange={(e) => setReqPhone(e.target.value)}
+                      placeholder="01XXXXXXXXX"
+                      className="w-full rounded-xl border border-neutral-300 px-3.5 py-2 text-sm font-mono-tabular"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-neutral-700">
+                      জিমেইল অ্যাড্রেস
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={reqEmail}
+                      onChange={(e) => setReqEmail(e.target.value)}
+                      placeholder="yourname@gmail.com"
+                      className="w-full rounded-xl border border-neutral-300 px-3.5 py-2 text-sm"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-neutral-700">
+                      পাসওয়ার্ড
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      value={reqPassword}
+                      onChange={(e) => setReqPassword(e.target.value)}
+                      placeholder="কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড"
+                      className="w-full rounded-xl border border-neutral-300 px-3.5 py-2 text-sm"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-neutral-700">
+                      দায়িত্ব / নোট (ঐচ্ছিক)
+                    </label>
+                    <input
+                      type="text"
+                      value={reqNote}
+                      onChange={(e) => setReqNote(e.target.value)}
+                      placeholder="যেমন: অর্ডার ম্যানেজমেন্ট"
+                      className="w-full rounded-xl border border-neutral-300 px-3.5 py-2 text-sm"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={authSubmitting}
+                    className="w-full py-2.5 px-4 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                  >
+                    {authSubmitting ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <UserPlus className="w-4 h-4" />
+                    )}
+                    <span>
+                      {authSubmitting ? 'পাঠানো হচ্ছে...' : 'অ্যাক্সেস রিকোয়েস্ট পাঠান'}
+                    </span>
+                  </button>
+                </form>
+              )}
+            </div>
           )}
 
           <div className="pt-2 border-t border-neutral-100 text-center">
@@ -1836,10 +2087,10 @@ export const AdminPanel: React.FC = () => {
             </div>
             <div className="min-w-0">
               <div className="text-sm font-bold tracking-tight text-neutral-900 truncate">
-                Habilux Admin
+                {isOwner ? 'ওনার অ্যাডমিন প্যানেল' : 'টিম অ্যাডমিন প্যানেল'}
               </div>
               <div className="text-[11px] font-medium text-neutral-500 truncate">
-                {dashboard?.currentUserName || authStatus.userName || 'Owner'} ·{' '}
+                {dashboard?.currentUserEmail || authStatus.email || dashboard?.currentUserName || roleDisplayLabel} ·{' '}
                 {roleDisplayLabel}
               </div>
             </div>
@@ -1960,7 +2211,9 @@ export const AdminPanel: React.FC = () => {
         {/* Desktop Top Bar Contract */}
         <header className="hidden lg:flex bg-white border-b border-neutral-200 px-8 py-4 items-center justify-between gap-8">
           <div className="flex items-center gap-2 min-w-0 text-sm text-neutral-500">
-            <span className="whitespace-nowrap">Admin</span>
+            <span className="whitespace-nowrap">
+              {isOwner ? 'ওনার অ্যাডমিন প্যানেল' : 'অ্যাডমিন'}
+            </span>
             <span>/</span>
             <span className="text-neutral-900 font-bold inline-flex items-center gap-1.5 truncate">
               <span>{activeNavItem.emoji}</span>
@@ -1969,6 +2222,12 @@ export const AdminPanel: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            {!isOwner && dashboard?.currentAccessExpiresAt && (
+              <span className="px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold inline-flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5" />
+                <span>{formatRemainingAccess(dashboard.currentAccessExpiresAt).label}</span>
+              </span>
+            )}
             <a
               href="/"
               target="_blank"
@@ -2496,6 +2755,14 @@ export const AdminPanel: React.FC = () => {
                         : prev
                     )
                   }
+                  onPluginsUpdated={
+                    isOwner
+                      ? (next: PluginSettings) =>
+                          setDashboard((prev) =>
+                            prev ? { ...prev, plugins: next } : prev
+                          )
+                      : undefined
+                  }
                 />
               )}
 
@@ -2514,11 +2781,23 @@ export const AdminPanel: React.FC = () => {
               {activeTab === 'security' && isOwner && (
                 <div className="space-y-5">
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-                    {/* Admin Login Link & Master Password */}
+                    {/* Owner Gmail Lock, Login URL & Manual Password Setup/Update */}
                     <div className="bg-white border border-neutral-200 rounded-2xl p-5 sm:p-6 space-y-4">
-                      <h3 className="text-base font-bold text-neutral-900">
-                        অ্যাডমিন পাসওয়ার্ড ও লগইন লিংক
-                      </h3>
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-base font-bold text-neutral-900">
+                          ওনার জিমেইল ও ম্যানুয়াল পাসওয়ার্ড
+                        </h3>
+                        <span className="text-[11px] font-bold text-emerald-700">
+                          ওনার লক সক্রিয়
+                        </span>
+                      </div>
+
+                      <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                        <span className="text-emerald-900 font-semibold truncate">
+                          ওনার জিমেইল: {dashboard.ownerEmail || authStatus.ownerEmail}
+                        </span>
+                      </div>
+
                       <div className="rounded-xl bg-neutral-50 border border-neutral-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
                         <span className="font-mono-tabular font-semibold text-neutral-700 truncate">
                           {window.location.origin}/admin
@@ -2534,6 +2813,24 @@ export const AdminPanel: React.FC = () => {
 
                       {!dashboard.envPasscodeActive && (
                         <form onSubmit={handleChangePassword} className="space-y-3 pt-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-neutral-700">
+                              {dashboard.ownerPasswordSet
+                                ? 'ম্যানুয়াল লগইন পাসওয়ার্ড পরিবর্তন করুন'
+                                : 'প্রথমবার ম্যানুয়াল লগইন পাসওয়ার্ড সেট করুন'}
+                            </span>
+                            {dashboard.ownerPasswordSet && (
+                              <button
+                                type="button"
+                                disabled={changingPwd}
+                                onClick={() => void handleClearManualPassword()}
+                                className="text-[11px] font-semibold text-rose-600 hover:underline cursor-pointer"
+                              >
+                                পাসওয়ার্ড বন্ধ করুন
+                              </button>
+                            )}
+                          </div>
+
                           {pwdMessage && (
                             <div
                               className={`rounded-lg px-3 py-2 text-xs font-medium ${
@@ -2545,14 +2842,18 @@ export const AdminPanel: React.FC = () => {
                               {pwdMessage.text}
                             </div>
                           )}
-                          <input
-                            type="password"
-                            required
-                            value={currentPwd}
-                            onChange={(e) => setCurrentPwd(e.target.value)}
-                            placeholder="বর্তমান পাসওয়ার্ড"
-                            className="w-full rounded-lg border border-neutral-300 px-3.5 py-2 text-sm"
-                          />
+
+                          {dashboard.ownerPasswordSet && (
+                            <input
+                              type="password"
+                              required
+                              value={currentPwd}
+                              onChange={(e) => setCurrentPwd(e.target.value)}
+                              placeholder="বর্তমান পাসওয়ার্ড"
+                              className="w-full rounded-lg border border-neutral-300 px-3.5 py-2 text-sm"
+                            />
+                          )}
+
                           <input
                             type="password"
                             required
@@ -2561,6 +2862,18 @@ export const AdminPanel: React.FC = () => {
                             placeholder="নতুন পাসওয়ার্ড (কমপক্ষে ৬ অক্ষর)"
                             className="w-full rounded-lg border border-neutral-300 px-3.5 py-2 text-sm"
                           />
+
+                          {!dashboard.ownerPasswordSet && (
+                            <input
+                              type="password"
+                              required
+                              value={confirmNextPwd}
+                              onChange={(e) => setConfirmNextPwd(e.target.value)}
+                              placeholder="নতুন পাসওয়ার্ড আবার লিখুন"
+                              className="w-full rounded-lg border border-neutral-300 px-3.5 py-2 text-sm"
+                            />
+                          )}
+
                           <button
                             type="submit"
                             disabled={changingPwd}
@@ -2568,7 +2881,11 @@ export const AdminPanel: React.FC = () => {
                           >
                             {changingPwd && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                             <span>
-                              {changingPwd ? 'আপডেট হচ্ছে...' : 'পাসওয়ার্ড আপডেট করুন'}
+                              {changingPwd
+                                ? 'সেভ হচ্ছে...'
+                                : dashboard.ownerPasswordSet
+                                  ? 'পাসওয়ার্ড আপডেট করুন'
+                                  : 'পাসওয়ার্ড সেট করুন'}
                             </span>
                           </button>
                         </form>
@@ -2664,38 +2981,244 @@ export const AdminPanel: React.FC = () => {
 
                   {/* Team Access Management */}
                   <div className="bg-white border border-neutral-200 rounded-2xl p-5 sm:p-6 space-y-5">
-                    <div className="flex items-center justify-between gap-3">
-                      <h3 className="text-base font-bold text-neutral-900 flex items-center gap-2">
-                        <Users className="w-4 h-4 text-neutral-700" />
-                        <span>টিম অ্যাক্সেস</span>
-                      </h3>
-                      <span className="text-xs font-semibold text-neutral-500 tabular-nums">
-                        {(dashboard.adminUsers || []).length} জন
-                      </span>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <h3 className="text-base font-bold text-neutral-900 flex items-center gap-2">
+                          <Users className="w-4 h-4 text-neutral-700" />
+                          <span>টিম অ্যাক্সেস ও রিকোয়েস্ট</span>
+                        </h3>
+                        <span className="text-xs font-semibold text-neutral-500 tabular-nums">
+                          {(dashboard.adminUsers || []).length} জন
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const reqUrl = `${window.location.origin}/admin?request=1`;
+                          void navigator.clipboard?.writeText(reqUrl);
+                          setCopiedRequestLink(true);
+                          window.setTimeout(() => setCopiedRequestLink(false), 2000);
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-neutral-300 bg-neutral-50 hover:bg-neutral-100 text-xs font-semibold text-neutral-800 inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {copiedRequestLink ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        ) : (
+                          <Link2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {copiedRequestLink ? 'রিকোয়েস্ট লিংক কপি হয়েছে!' : 'রিকোয়েস্ট লিংক কপি করুন'}
+                        </span>
+                      </button>
                     </div>
 
+                    {teamMessage && (
+                      <div
+                        className={`rounded-xl px-3.5 py-2.5 text-xs font-semibold border ${
+                          teamMessage.type === 'success'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-red-50 text-red-700 border-red-200'
+                        }`}
+                      >
+                        {teamMessage.text}
+                      </div>
+                    )}
+
+                    {/* Pending Access Requests */}
+                    {(() => {
+                      const pendingUsers = (dashboard.adminUsers || []).filter(
+                        (u) => u.status === 'pending'
+                      );
+                      if (pendingUsers.length === 0) return null;
+                      return (
+                        <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-4 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-amber-900">
+                              অপেক্ষমাণ অ্যাক্সেস রিকোয়েস্ট ({pendingUsers.length}টি)
+                            </span>
+                            <span className="text-[11px] font-medium text-amber-800">
+                              রোল ও মেয়াদ ঠিক করে এক্সেপ্ট বা রিজেক্ট করুন
+                            </span>
+                          </div>
+
+                          <div className="space-y-2.5">
+                            {pendingUsers.map((reqUser) => {
+                              const pickedRole = approvalRoles[reqUser.id] || reqUser.role;
+                              const pickedDur =
+                                approvalDurations[reqUser.id] || DEFAULT_DURATION_SELECTION;
+                              return (
+                                <div
+                                  key={reqUser.id}
+                                  className="rounded-xl border border-amber-200 bg-white p-3.5 space-y-3"
+                                >
+                                  <div className="flex flex-wrap items-start justify-between gap-2">
+                                    <div className="space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-2 text-sm">
+                                        <span className="font-bold text-neutral-900">
+                                          {reqUser.name}
+                                        </span>
+                                        {reqUser.phone && (
+                                          <span className="text-xs font-mono-tabular text-neutral-700 font-semibold">
+                                            {reqUser.phone}
+                                          </span>
+                                        )}
+                                        <span className="text-xs font-mono-tabular text-neutral-500">
+                                          {reqUser.email}
+                                        </span>
+                                      </div>
+                                      {reqUser.note && (
+                                        <p className="text-xs text-neutral-500">{reqUser.note}</p>
+                                      )}
+                                      <p className="text-[11px] text-neutral-400">
+                                        রিকোয়েস্ট: {new Date(reqUser.createdAt).toLocaleString('bn-BD')}
+                                      </p>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-neutral-100">
+                                    <select
+                                      value={pickedRole}
+                                      onChange={(e) =>
+                                        setApprovalRoles((prev) => ({
+                                          ...prev,
+                                          [reqUser.id]:
+                                            e.target.value === 'order-manager'
+                                              ? 'order-manager'
+                                              : e.target.value === 'admin'
+                                                ? 'admin'
+                                                : 'co-admin',
+                                        }))
+                                      }
+                                      className="rounded-lg border border-neutral-300 bg-white px-2.5 py-1.5 text-xs font-semibold"
+                                    >
+                                      <option value="admin">Admin</option>
+                                      <option value="co-admin">Co-Admin</option>
+                                      <option value="order-manager">Order Manager</option>
+                                    </select>
+
+                                    <select
+                                      value={pickedDur.preset}
+                                      onChange={(e) =>
+                                        setApprovalDurations((prev) => ({
+                                          ...prev,
+                                          [reqUser.id]: {
+                                            ...(prev[reqUser.id] || DEFAULT_DURATION_SELECTION),
+                                            preset: e.target.value as DurationPreset,
+                                          },
+                                        }))
+                                      }
+                                      className="rounded-lg border border-neutral-300 bg-white px-2.5 py-1.5 text-xs font-semibold"
+                                    >
+                                      <option value="unlimited">স্থায়ী (আজীবন)</option>
+                                      <option value="15">১৫ মিনিট</option>
+                                      <option value="30">৩০ মিনিট</option>
+                                      <option value="60">১ ঘণ্টা</option>
+                                      <option value="180">৩ ঘণ্টা</option>
+                                      <option value="360">৬ ঘণ্টা</option>
+                                      <option value="720">১২ ঘণ্টা</option>
+                                      <option value="1440">২৪ ঘণ্টা (১ দিন)</option>
+                                      <option value="10080">৭ দিন</option>
+                                      <option value="custom">কাস্টম সময়...</option>
+                                    </select>
+
+                                    {pickedDur.preset === 'custom' && (
+                                      <div className="inline-flex items-center gap-1">
+                                        <input
+                                          type="number"
+                                          min={1}
+                                          value={pickedDur.customValue}
+                                          onChange={(e) =>
+                                            setApprovalDurations((prev) => ({
+                                              ...prev,
+                                              [reqUser.id]: {
+                                                ...(prev[reqUser.id] || DEFAULT_DURATION_SELECTION),
+                                                preset: 'custom',
+                                                customValue: e.target.value,
+                                              },
+                                            }))
+                                          }
+                                          className="w-16 rounded-lg border border-neutral-300 px-2 py-1.5 text-xs font-mono-tabular"
+                                        />
+                                        <select
+                                          value={pickedDur.customUnit}
+                                          onChange={(e) =>
+                                            setApprovalDurations((prev) => ({
+                                              ...prev,
+                                              [reqUser.id]: {
+                                                ...(prev[reqUser.id] || DEFAULT_DURATION_SELECTION),
+                                                preset: 'custom',
+                                                customUnit: e.target.value as
+                                                  | 'minutes'
+                                                  | 'hours'
+                                                  | 'days',
+                                              },
+                                            }))
+                                          }
+                                          className="rounded-lg border border-neutral-300 bg-white px-2 py-1.5 text-xs"
+                                        >
+                                          <option value="minutes">মিনিট</option>
+                                          <option value="hours">ঘণ্টা</option>
+                                          <option value="days">দিন</option>
+                                        </select>
+                                      </div>
+                                    )}
+
+                                    <div className="flex items-center gap-2 ml-auto">
+                                      <button
+                                        type="button"
+                                        disabled={actionBusy}
+                                        onClick={() => {
+                                          const mins = resolveDurationMinutes(pickedDur);
+                                          if (pickedDur.preset === 'custom' && mins === null) {
+                                            setTeamMessage({
+                                              type: 'error',
+                                              text: 'কাস্টম মেয়াদের জন্য সঠিক সংখ্যা লিখুন।',
+                                            });
+                                            return;
+                                          }
+                                          void handleUpdateTeamUser(reqUser.id, {
+                                            status: 'active',
+                                            role: pickedRole,
+                                            durationMinutes: mins,
+                                            unlimited: mins === null,
+                                          });
+                                        }}
+                                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
+                                      >
+                                        <UserCheck className="w-3.5 h-3.5" />
+                                        <span>এক্সেপ্ট</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={actionBusy}
+                                        onClick={() => void handleRejectTeamRequest(reqUser)}
+                                        className="px-3 py-1.5 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
+                                      >
+                                        <XCircle className="w-3.5 h-3.5" />
+                                        <span>রিজেক্ট</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {/* Direct Add Team Member Form */}
                     <form
                       onSubmit={handleAddTeamUser}
                       className="rounded-xl border border-neutral-200 bg-neutral-50/60 p-4 space-y-3"
                     >
                       <div className="text-xs font-semibold text-neutral-700 flex items-center gap-1.5">
                         <UserPlus className="w-3.5 h-3.5" />
-                        <span>নতুন টিম মেম্বার যোগ করুন</span>
+                        <span>সরাসরি নতুন টিম মেম্বার যোগ করুন</span>
                       </div>
 
-                      {teamMessage && (
-                        <div
-                          className={`rounded-lg px-3 py-2 text-xs font-medium ${
-                            teamMessage.type === 'success'
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                              : 'bg-red-50 text-red-700 border border-red-200'
-                          }`}
-                        >
-                          {teamMessage.text}
-                        </div>
-                      )}
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                         <input
                           type="text"
                           required
@@ -2705,19 +3228,25 @@ export const AdminPanel: React.FC = () => {
                           className="rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm"
                         />
                         <input
-                          type="text"
+                          type="tel"
+                          value={newTeamPhone}
+                          onChange={(e) => setNewTeamPhone(e.target.value)}
+                          placeholder="মোবাইল নাম্বার (ঐচ্ছিক)"
+                          className="rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm font-mono-tabular"
+                        />
+                        <input
+                          type="email"
                           required
                           value={newTeamEmail}
                           onChange={(e) => setNewTeamEmail(e.target.value)}
-                          placeholder="ইমেইল বা ইউজারনেম"
+                          placeholder="জিমেইল (example@gmail.com)"
                           className="rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm"
                         />
                         <input
                           type="password"
-                          required
                           value={newTeamPassword}
                           onChange={(e) => setNewTeamPassword(e.target.value)}
-                          placeholder="পাসওয়ার্ড (৬+ অক্ষর)"
+                          placeholder="পাসওয়ার্ড (ঐচ্ছিক)"
                           className="rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm"
                         />
                         <select
@@ -2737,133 +3266,308 @@ export const AdminPanel: React.FC = () => {
                           <option value="co-admin">Co-Admin</option>
                           <option value="order-manager">Order Manager</option>
                         </select>
-                        <button
-                          type="submit"
-                          disabled={teamSubmitting}
-                          className="px-4 py-2 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                        >
-                          {teamSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                          <span>{teamSubmitting ? 'যোগ হচ্ছে...' : 'যোগ করুন'}</span>
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={newTeamDuration.preset}
+                            onChange={(e) =>
+                              setNewTeamDuration((prev) => ({
+                                ...prev,
+                                preset: e.target.value as DurationPreset,
+                              }))
+                            }
+                            className="flex-1 rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm"
+                          >
+                            <option value="unlimited">স্থায়ী (আজীবন)</option>
+                            <option value="15">১৫ মিনিট</option>
+                            <option value="30">৩০ মিনিট</option>
+                            <option value="60">১ ঘণ্টা</option>
+                            <option value="180">৩ ঘণ্টা</option>
+                            <option value="360">৬ ঘণ্টা</option>
+                            <option value="1440">২৪ ঘণ্টা</option>
+                            <option value="10080">৭ দিন</option>
+                            <option value="custom">কাস্টম সময়...</option>
+                          </select>
+                          <button
+                            type="submit"
+                            disabled={teamSubmitting}
+                            className="px-4 py-2 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                          >
+                            {teamSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                            <span>{teamSubmitting ? 'যোগ হচ্ছে...' : 'যোগ করুন'}</span>
+                          </button>
+                        </div>
                       </div>
+
+                      {newTeamDuration.preset === 'custom' && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                          <span className="font-semibold text-neutral-600">কাস্টম মেয়াদ:</span>
+                          <input
+                            type="number"
+                            min={1}
+                            value={newTeamDuration.customValue}
+                            onChange={(e) =>
+                              setNewTeamDuration((prev) => ({
+                                ...prev,
+                                customValue: e.target.value,
+                              }))
+                            }
+                            className="w-20 rounded-lg border border-neutral-300 bg-white px-2.5 py-1.5 text-xs font-mono-tabular"
+                          />
+                          <select
+                            value={newTeamDuration.customUnit}
+                            onChange={(e) =>
+                              setNewTeamDuration((prev) => ({
+                                ...prev,
+                                customUnit: e.target.value as 'minutes' | 'hours' | 'days',
+                              }))
+                            }
+                            className="rounded-lg border border-neutral-300 bg-white px-2.5 py-1.5 text-xs"
+                          >
+                            <option value="minutes">মিনিট</option>
+                            <option value="hours">ঘণ্টা</option>
+                            <option value="days">দিন</option>
+                          </select>
+                        </div>
+                      )}
                     </form>
 
-                    {(dashboard.adminUsers || []).length === 0 ? (
-                      <div className="rounded-xl border border-dashed border-neutral-200 p-5 text-center text-xs text-neutral-500">
-                        এখনো কোনো টিম মেম্বার নেই।
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-neutral-200 border border-neutral-200 rounded-xl overflow-hidden">
-                        {(dashboard.adminUsers || []).map((user) => (
-                          <div
-                            key={user.id}
-                            className="p-3.5 bg-white flex flex-wrap items-center justify-between gap-3"
-                          >
-                            <div className="space-y-0.5 min-w-0">
-                              <div className="flex items-center gap-2 flex-wrap text-sm">
-                                <span className="font-bold text-neutral-900">
-                                  {user.name}
-                                </span>
-                                <span className="text-xs text-neutral-500 font-mono-tabular">
-                                  {user.email}
-                                </span>
-                                <span aria-hidden="true" className="text-neutral-300">
-                                  ·
-                                </span>
-                                <span
-                                  className={`text-xs font-semibold ${
-                                    user.status === 'active'
-                                      ? 'text-emerald-700'
-                                      : user.status === 'pending'
-                                        ? 'text-amber-700'
-                                        : 'text-red-600'
-                                  }`}
-                                >
-                                  {user.status === 'active'
-                                    ? 'সক্রিয়'
-                                    : user.status === 'pending'
-                                      ? 'অপেক্ষমান'
-                                      : 'বন্ধ'}
-                                </span>
-                              </div>
-                              {user.note && (
-                                <p className="text-xs text-neutral-500">{user.note}</p>
-                              )}
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-2">
-                              <select
-                                disabled={actionBusy}
-                                value={user.role}
-                                onChange={(e) => {
-                                  const nextRole =
-                                    e.target.value === 'order-manager'
-                                      ? 'order-manager'
-                                      : e.target.value === 'admin'
-                                        ? 'admin'
-                                        : 'co-admin';
-                                  void handleUpdateTeamUser(user.id, {
-                                    role: nextRole,
-                                  });
-                                }}
-                                className="rounded-lg border border-neutral-300 px-2.5 py-1.5 text-xs bg-white disabled:opacity-60"
-                              >
-                                <option value="admin">Admin</option>
-                                <option value="co-admin">Co-Admin</option>
-                                <option value="order-manager">Order Manager</option>
-                              </select>
-
-                              {user.status !== 'active' ? (
-                                <button
-                                  type="button"
-                                  disabled={actionBusy}
-                                  onClick={() => {
-                                    void handleUpdateTeamUser(user.id, {
-                                      status: 'active',
-                                    });
-                                  }}
-                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
-                                >
-                                  {actionBusy ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <UserCheck className="w-3.5 h-3.5" />
-                                  )}
-                                  <span>অনুমোদন</span>
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={actionBusy}
-                                  onClick={() => {
-                                    void handleUpdateTeamUser(user.id, {
-                                      status: 'suspended',
-                                    });
-                                  }}
-                                  className="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
-                                >
-                                  {actionBusy ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <XCircle className="w-3.5 h-3.5" />
-                                  )}
-                                  <span>বন্ধ করুন</span>
-                                </button>
-                              )}
-
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteUserTarget(user)}
-                                className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 cursor-pointer"
-                                aria-label="Delete admin user"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
+                    {/* Active & Suspended Team Members */}
+                    {(() => {
+                      const managedUsers = (dashboard.adminUsers || []).filter(
+                        (u) => u.status !== 'pending'
+                      );
+                      if (managedUsers.length === 0) {
+                        return (
+                          <div className="rounded-xl border border-dashed border-neutral-200 p-5 text-center text-xs text-neutral-500">
+                            এখনো কোনো অনুমোদিত টিম মেম্বার নেই।
                           </div>
-                        ))}
-                      </div>
-                    )}
+                        );
+                      }
+                      return (
+                        <div className="divide-y divide-neutral-200 border border-neutral-200 rounded-xl overflow-hidden">
+                          {managedUsers.map((user) => {
+                            const remaining = formatRemainingAccess(user.accessExpiresAt);
+                            const isEditingDur = editingDurationUserId === user.id;
+                            return (
+                              <div key={user.id} className="p-3.5 bg-white space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-3">
+                                  <div className="space-y-0.5 min-w-0">
+                                    <div className="flex items-center gap-2 flex-wrap text-sm">
+                                      <span className="font-bold text-neutral-900">
+                                        {user.name}
+                                      </span>
+                                      {user.phone && (
+                                        <span className="text-xs font-mono-tabular text-neutral-600">
+                                          {user.phone}
+                                        </span>
+                                      )}
+                                      <span className="text-xs text-neutral-500 font-mono-tabular">
+                                        {user.email}
+                                      </span>
+                                      <span aria-hidden="true" className="text-neutral-300">
+                                        ·
+                                      </span>
+                                      <span className="text-[11px] font-semibold text-neutral-600">
+                                        {user.authType === 'both' ? 'Gmail + পাসওয়ার্ড' : 'শুধু Gmail'}
+                                      </span>
+                                      <span aria-hidden="true" className="text-neutral-300">
+                                        ·
+                                      </span>
+                                      <span
+                                        className={`text-xs font-semibold ${
+                                          user.status === 'suspended' || remaining.expired
+                                            ? 'text-red-600'
+                                            : remaining.isTimed
+                                              ? 'text-amber-700'
+                                              : 'text-emerald-700'
+                                        }`}
+                                      >
+                                        {user.status === 'suspended'
+                                          ? 'বন্ধ'
+                                          : remaining.label}
+                                      </span>
+                                    </div>
+                                    {user.note && (
+                                      <p className="text-xs text-neutral-500">{user.note}</p>
+                                    )}
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <select
+                                      disabled={actionBusy}
+                                      value={user.role}
+                                      onChange={(e) => {
+                                        const nextRole =
+                                          e.target.value === 'order-manager'
+                                            ? 'order-manager'
+                                            : e.target.value === 'admin'
+                                              ? 'admin'
+                                              : 'co-admin';
+                                        void handleUpdateTeamUser(user.id, {
+                                          role: nextRole,
+                                        });
+                                      }}
+                                      className="rounded-lg border border-neutral-300 px-2.5 py-1.5 text-xs bg-white disabled:opacity-60"
+                                    >
+                                      <option value="admin">Admin</option>
+                                      <option value="co-admin">Co-Admin</option>
+                                      <option value="order-manager">Order Manager</option>
+                                    </select>
+
+                                    <button
+                                      type="button"
+                                      disabled={actionBusy}
+                                      onClick={() => {
+                                        if (isEditingDur) {
+                                          setEditingDurationUserId(null);
+                                        } else {
+                                          setEditingDurationUserId(user.id);
+                                          setEditDurationDraft(DEFAULT_DURATION_SELECTION);
+                                        }
+                                      }}
+                                      className="px-2.5 py-1.5 rounded-lg border border-neutral-300 bg-neutral-50 hover:bg-neutral-100 text-neutral-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <Clock className="w-3.5 h-3.5" />
+                                      <span>সময় দিন</span>
+                                    </button>
+
+                                    {user.status !== 'active' ? (
+                                      <button
+                                        type="button"
+                                        disabled={actionBusy}
+                                        onClick={() => {
+                                          void handleUpdateTeamUser(user.id, {
+                                            status: 'active',
+                                          });
+                                        }}
+                                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
+                                      >
+                                        <UserCheck className="w-3.5 h-3.5" />
+                                        <span>চালু করুন</span>
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={actionBusy}
+                                        onClick={() => {
+                                          void handleUpdateTeamUser(user.id, {
+                                            status: 'suspended',
+                                          });
+                                        }}
+                                        className="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
+                                      >
+                                        <XCircle className="w-3.5 h-3.5" />
+                                        <span>বন্ধ করুন</span>
+                                      </button>
+                                    )}
+
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteUserTarget(user)}
+                                      className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 cursor-pointer"
+                                      aria-label="Delete admin user"
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {isEditingDur && (
+                                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-neutral-100 text-xs">
+                                    <span className="font-semibold text-neutral-700">
+                                      নতুন মেয়াদ:
+                                    </span>
+                                    <select
+                                      value={editDurationDraft.preset}
+                                      onChange={(e) =>
+                                        setEditDurationDraft((prev) => ({
+                                          ...prev,
+                                          preset: e.target.value as DurationPreset,
+                                        }))
+                                      }
+                                      className="rounded-lg border border-neutral-300 bg-white px-2.5 py-1 text-xs"
+                                    >
+                                      <option value="unlimited">স্থায়ী (আজীবন)</option>
+                                      <option value="15">১৫ মিনিট</option>
+                                      <option value="30">৩০ মিনিট</option>
+                                      <option value="60">১ ঘণ্টা</option>
+                                      <option value="180">৩ ঘণ্টা</option>
+                                      <option value="360">৬ ঘণ্টা</option>
+                                      <option value="720">১২ ঘণ্টা</option>
+                                      <option value="1440">২৪ ঘণ্টা</option>
+                                      <option value="10080">৭ দিন</option>
+                                      <option value="custom">কাস্টম সময়...</option>
+                                    </select>
+                                    {editDurationDraft.preset === 'custom' && (
+                                      <>
+                                        <input
+                                          type="number"
+                                          min={1}
+                                          value={editDurationDraft.customValue}
+                                          onChange={(e) =>
+                                            setEditDurationDraft((prev) => ({
+                                              ...prev,
+                                              customValue: e.target.value,
+                                            }))
+                                          }
+                                          className="w-16 rounded-lg border border-neutral-300 px-2 py-1 text-xs font-mono-tabular"
+                                        />
+                                        <select
+                                          value={editDurationDraft.customUnit}
+                                          onChange={(e) =>
+                                            setEditDurationDraft((prev) => ({
+                                              ...prev,
+                                              customUnit: e.target.value as
+                                                | 'minutes'
+                                                | 'hours'
+                                                | 'days',
+                                            }))
+                                          }
+                                          className="rounded-lg border border-neutral-300 bg-white px-2 py-1 text-xs"
+                                        >
+                                          <option value="minutes">মিনিট</option>
+                                          <option value="hours">ঘণ্টা</option>
+                                          <option value="days">দিন</option>
+                                        </select>
+                                      </>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={actionBusy}
+                                      onClick={() => {
+                                        const mins = resolveDurationMinutes(editDurationDraft);
+                                        if (editDurationDraft.preset === 'custom' && mins === null) {
+                                          setTeamMessage({
+                                            type: 'error',
+                                            text: 'সঠিক মেয়াদ সংখ্যা লিখুন।',
+                                          });
+                                          return;
+                                        }
+                                        void handleUpdateTeamUser(user.id, {
+                                          status: 'active',
+                                          durationMinutes: mins,
+                                          unlimited: mins === null,
+                                        }).then(() => setEditingDurationUserId(null));
+                                      }}
+                                      className="px-3 py-1 rounded-lg bg-neutral-900 text-white font-semibold cursor-pointer"
+                                    >
+                                      সেভ
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingDurationUserId(null)}
+                                      className="px-2.5 py-1 rounded-lg border border-neutral-300 text-neutral-600 cursor-pointer"
+                                    >
+                                      বাতিল
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Separated Reset Controls */}
@@ -3219,14 +3923,16 @@ export const AdminPanel: React.FC = () => {
 
               <div className="space-y-2 pt-1 border-t border-neutral-200">
                 <label className="block text-xs font-semibold text-neutral-700">
-                  নিশ্চিত করতে বর্তমান ওনার পাসওয়ার্ড দিন:
+                  {dashboard?.ownerPasswordSet
+                    ? 'নিশ্চিত করতে বর্তমান ওনার পাসওয়ার্ড দিন:'
+                    : 'নিশ্চিত করতে বক্সে ইংরেজিতে RESET লিখুন:'}
                 </label>
                 <input
-                  type="password"
+                  type={dashboard?.ownerPasswordSet ? 'password' : 'text'}
                   required
                   value={resetPasswordInput}
                   onChange={(e) => setResetPasswordInput(e.target.value)}
-                  placeholder="ওনার পাসওয়ার্ড লিখুন"
+                  placeholder={dashboard?.ownerPasswordSet ? 'ওনার পাসওয়ার্ড লিখুন' : 'RESET'}
                   className="w-full rounded-xl border border-neutral-300 px-3.5 py-2.5 text-sm focus:outline-none focus:border-neutral-900"
                 />
               </div>
@@ -3368,14 +4074,16 @@ export const AdminPanel: React.FC = () => {
 
               <div className="space-y-2 pt-1 border-t border-neutral-200">
                 <label className="block text-xs font-semibold text-neutral-700">
-                  নিশ্চিত করতে বর্তমান ওনার পাসওয়ার্ড দিন:
+                  {dashboard?.ownerPasswordSet
+                    ? 'নিশ্চিত করতে বর্তমান ওনার পাসওয়ার্ড দিন:'
+                    : 'নিশ্চিত করতে বক্সে ইংরেজিতে RESET লিখুন:'}
                 </label>
                 <input
-                  type="password"
+                  type={dashboard?.ownerPasswordSet ? 'password' : 'text'}
                   required
                   value={resetPasswordInput}
                   onChange={(e) => setResetPasswordInput(e.target.value)}
-                  placeholder="ওনার পাসওয়ার্ড লিখুন"
+                  placeholder={dashboard?.ownerPasswordSet ? 'ওনার পাসওয়ার্ড লিখুন' : 'RESET'}
                   className="w-full rounded-xl border border-neutral-300 px-3.5 py-2.5 text-sm focus:outline-none focus:border-rose-500"
                 />
               </div>

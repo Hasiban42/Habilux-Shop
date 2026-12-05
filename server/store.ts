@@ -10,6 +10,7 @@ import type {
   AdminRole,
   AdminUser,
   DatabaseSummary,
+  ExtraTelegramBot,
   HighlightOffer,
   LandingPage,
   Order,
@@ -17,6 +18,8 @@ import type {
   PublicPluginConfig,
   TrashItemType,
 } from '../src/types';
+
+export const PRIMARY_OWNER_EMAIL = 'hsaiban523@gmail.com';
 
 export interface StoredAdminSession {
   expiry: number;
@@ -27,7 +30,7 @@ export interface StoredAdminSession {
 }
 
 export interface StoredAdminUser extends AdminUser {
-  passwordHash: string;
+  passwordHash?: string;
 }
 
 export interface StoredTrashItem {
@@ -41,6 +44,8 @@ export interface StoredTrashItem {
 }
 
 export interface DatabaseState {
+  ownerEmail?: string;
+  sessionSecret?: string;
   adminPasswordHash: string | null;
   adminUsers?: StoredAdminUser[];
   pages: LandingPage[];
@@ -53,9 +58,15 @@ export interface DatabaseState {
 }
 
 interface AdminAccessVault {
+  ownerEmail?: string;
+  sessionSecret?: string;
   adminPasswordHash: string | null;
   adminUsers: StoredAdminUser[];
   updatedAt: string;
+}
+
+export function getOwnerEmail(_db?: Pick<DatabaseState, 'ownerEmail'>): string {
+  return PRIMARY_OWNER_EMAIL;
 }
 
 export function isServerlessRuntime(): boolean {
@@ -86,6 +97,8 @@ const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
 export function createInitialState(): DatabaseState {
   const now = new Date().toISOString();
   return {
+    ownerEmail: PRIMARY_OWNER_EMAIL,
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
     adminPasswordHash: null,
     adminUsers: [],
     trash: [],
@@ -128,6 +141,41 @@ function writeJsonAtomic(targetFile: string, data: unknown): void {
   fs.renameSync(tempPath, targetFile);
 }
 
+export function mergePluginsWithDefaults(rawPlugins?: Partial<PluginSettings>): PluginSettings {
+  const defaults = createDefaultPlugins();
+  if (!rawPlugins || typeof rawPlugins !== 'object') {
+    return defaults;
+  }
+  const rawExtraBots = Array.isArray(rawPlugins.telegram?.extraBots)
+    ? rawPlugins.telegram.extraBots
+    : [];
+  return {
+    telegram: {
+      ...defaults.telegram,
+      ...(rawPlugins.telegram || {}),
+      extraBots: rawExtraBots.map((bot, idx) => ({
+        id: String(bot?.id || `tg-bot-${idx + 2}`),
+        label: String(bot?.label || `অতিরিক্ত বট ${idx + 2}`).trim() || `অতিরিক্ত বট ${idx + 2}`,
+        enabled: bot?.enabled !== false,
+        botToken: typeof bot?.botToken === 'string' ? bot.botToken : '',
+        chatId: String(bot?.chatId || '').trim(),
+        notifyOnStatusChange: Boolean(bot?.notifyOnStatusChange),
+      })),
+    },
+    whatsappApi: { ...defaults.whatsappApi, ...(rawPlugins.whatsappApi || {}) },
+    duplicateGuard: { ...defaults.duplicateGuard, ...(rawPlugins.duplicateGuard || {}) },
+    pixelTracking: { ...defaults.pixelTracking, ...(rawPlugins.pixelTracking || {}) },
+    bdPhoneValidator: { ...defaults.bdPhoneValidator, ...(rawPlugins.bdPhoneValidator || {}) },
+    whatsappConfirm: { ...defaults.whatsappConfirm, ...(rawPlugins.whatsappConfirm || {}) },
+    stickyOrderBar: { ...defaults.stickyOrderBar, ...(rawPlugins.stickyOrderBar || {}) },
+    orderConsolidator: { ...defaults.orderConsolidator, ...(rawPlugins.orderConsolidator || {}) },
+    promoBanner: { ...defaults.promoBanner, ...(rawPlugins.promoBanner || {}) },
+    couponCode: { ...defaults.couponCode, ...(rawPlugins.couponCode || {}) },
+    urgencyAlerts: { ...defaults.urgencyAlerts, ...(rawPlugins.urgencyAlerts || {}) },
+    googleSheetsExport: { ...defaults.googleSheetsExport, ...(rawPlugins.googleSheetsExport || {}) },
+  };
+}
+
 function tryReadDatabaseFile(filePath: string): DatabaseState | null {
   if (!fs.existsSync(filePath)) return null;
   try {
@@ -136,6 +184,7 @@ function tryReadDatabaseFile(filePath: string): DatabaseState | null {
     if (!parsed || !Array.isArray(parsed.pages) || !Array.isArray(parsed.orders) || !parsed.plugins) {
       return null;
     }
+    parsed.plugins = mergePluginsWithDefaults(parsed.plugins);
     if (!Array.isArray(parsed.adminUsers)) {
       parsed.adminUsers = [];
     }
@@ -161,6 +210,8 @@ function loadAdminAccessVault(): AdminAccessVault | null {
     const parsed = JSON.parse(raw) as Partial<AdminAccessVault>;
     if (!parsed || typeof parsed !== 'object') return null;
     return {
+      ownerEmail: typeof parsed.ownerEmail === 'string' ? parsed.ownerEmail : PRIMARY_OWNER_EMAIL,
+      sessionSecret: typeof parsed.sessionSecret === 'string' ? parsed.sessionSecret : undefined,
       adminPasswordHash: typeof parsed.adminPasswordHash === 'string' ? parsed.adminPasswordHash : null,
       adminUsers: Array.isArray(parsed.adminUsers) ? parsed.adminUsers : [],
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
@@ -170,8 +221,12 @@ function loadAdminAccessVault(): AdminAccessVault | null {
   }
 }
 
-function saveAdminAccessVault(state: Pick<DatabaseState, 'adminPasswordHash' | 'adminUsers'>): void {
+function saveAdminAccessVault(
+  state: Pick<DatabaseState, 'ownerEmail' | 'sessionSecret' | 'adminPasswordHash' | 'adminUsers'>
+): void {
   const vault: AdminAccessVault = {
+    ownerEmail: state.ownerEmail || PRIMARY_OWNER_EMAIL,
+    sessionSecret: state.sessionSecret,
     adminPasswordHash: state.adminPasswordHash ?? null,
     adminUsers: Array.isArray(state.adminUsers) ? state.adminUsers : [],
     updatedAt: new Date().toISOString(),
@@ -184,11 +239,15 @@ export function clearAdminAccessVault(options: {
   clearOwnerHash?: boolean;
 }): void {
   const current = loadAdminAccessVault() || {
+    ownerEmail: PRIMARY_OWNER_EMAIL,
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
     adminPasswordHash: null,
     adminUsers: [],
     updatedAt: new Date().toISOString(),
   };
   const next: AdminAccessVault = {
+    ownerEmail: current.ownerEmail || PRIMARY_OWNER_EMAIL,
+    sessionSecret: current.sessionSecret,
     adminPasswordHash: options.clearOwnerHash ? null : current.adminPasswordHash,
     adminUsers: options.clearUsers ? [] : current.adminUsers,
     updatedAt: new Date().toISOString(),
@@ -208,8 +267,8 @@ export function loadDb(): DatabaseState {
     recovered = true;
   }
 
-  // Reconcile team access & owner credential from the dedicated vault so
-  // team members (Admin / Co-Admin / Order Manager) are never lost on partial resets.
+  // Reconcile team access, session secret & owner credential from the dedicated vault so
+  // team members and Owner login continuity are never lost on partial resets.
   const vault = loadAdminAccessVault();
   if (vault) {
     if ((!state.adminUsers || state.adminUsers.length === 0) && vault.adminUsers.length > 0) {
@@ -220,8 +279,21 @@ export function loadDb(): DatabaseState {
       state.adminPasswordHash = vault.adminPasswordHash;
       recovered = true;
     }
+    if (!state.sessionSecret && vault.sessionSecret) {
+      state.sessionSecret = vault.sessionSecret;
+      recovered = true;
+    }
   } else {
     saveAdminAccessVault(state);
+  }
+
+  if (!state.sessionSecret) {
+    state.sessionSecret = crypto.randomBytes(32).toString('hex');
+    recovered = true;
+  }
+  if (state.ownerEmail !== PRIMARY_OWNER_EMAIL) {
+    state.ownerEmail = PRIMARY_OWNER_EMAIL;
+    recovered = true;
   }
 
   if (recovered) {
@@ -385,30 +457,66 @@ export function verifyPassword(password: string, stored: string): boolean {
   return crypto.timingSafeEqual(derived, originalBuffer);
 }
 
+function maskSecretPreview(secret: string): string {
+  if (!secret) return '';
+  if (secret.length > 8) {
+    return `${secret.slice(0, 4)}••••${secret.slice(-4)}`;
+  }
+  return '••••••••';
+}
+
 export function sanitizePluginsForAdmin(plugins: PluginSettings): PluginSettings {
+  const merged = mergePluginsWithDefaults(plugins);
   const envToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
-  const storedToken = plugins.telegram.botToken?.trim() || '';
+  const storedToken = merged.telegram.botToken?.trim() || '';
   const effectiveToken = envToken || storedToken;
   const effectiveChatId =
-    plugins.telegram.chatId?.trim() || process.env.TELEGRAM_CHAT_ID?.trim() || '';
-  const preview =
-    effectiveToken.length > 8
-      ? `${effectiveToken.slice(0, 4)}••••${effectiveToken.slice(-4)}`
-      : effectiveToken
-        ? '••••••••'
-        : '';
+    merged.telegram.chatId?.trim() || process.env.TELEGRAM_CHAT_ID?.trim() || '';
+
+  const sanitizedExtraBots: ExtraTelegramBot[] = (merged.telegram.extraBots || []).map((bot) => {
+    const rawToken = bot.botToken?.trim() || '';
+    return {
+      id: bot.id,
+      label: bot.label,
+      enabled: bot.enabled,
+      botToken: undefined,
+      botTokenConfigured: Boolean(rawToken),
+      botTokenPreview: maskSecretPreview(rawToken),
+      chatId: bot.chatId,
+      notifyOnStatusChange: bot.notifyOnStatusChange,
+    };
+  });
+
+  const envWaToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim() || '';
+  const storedWaToken = merged.whatsappApi.accessToken?.trim() || '';
+  const effectiveWaToken = envWaToken || storedWaToken;
+
+  const envWaKey = process.env.WHATSAPP_API_KEY?.trim() || '';
+  const storedWaKey = merged.whatsappApi.apiKey?.trim() || '';
+  const effectiveWaKey = envWaKey || storedWaKey;
 
   return {
-    ...plugins,
+    ...merged,
     telegram: {
       enabled:
-        plugins.telegram.enabled ||
+        merged.telegram.enabled ||
         Boolean(envToken && effectiveChatId),
+      botToken: undefined,
       botTokenConfigured: Boolean(effectiveToken),
-      botTokenPreview: preview,
+      botTokenPreview: maskSecretPreview(effectiveToken),
       chatId: effectiveChatId,
-      customTemplate: plugins.telegram.customTemplate,
-      notifyOnStatusChange: plugins.telegram.notifyOnStatusChange,
+      customTemplate: merged.telegram.customTemplate,
+      notifyOnStatusChange: merged.telegram.notifyOnStatusChange,
+      extraBots: sanitizedExtraBots,
+    },
+    whatsappApi: {
+      ...merged.whatsappApi,
+      accessToken: undefined,
+      accessTokenConfigured: Boolean(effectiveWaToken),
+      accessTokenPreview: maskSecretPreview(effectiveWaToken),
+      apiKey: undefined,
+      apiKeyConfigured: Boolean(effectiveWaKey),
+      apiKeyPreview: maskSecretPreview(effectiveWaKey),
     },
   };
 }
@@ -416,15 +524,26 @@ export function sanitizePluginsForAdmin(plugins: PluginSettings): PluginSettings
 export function sanitizePluginsForPublic(
   plugins: PluginSettings
 ): PublicPluginConfig {
+  const merged = mergePluginsWithDefaults(plugins);
   return {
-    duplicateGuardEnabled: plugins.duplicateGuard.enabled,
-    pixelTracking: plugins.pixelTracking,
-    bdPhoneValidator: plugins.bdPhoneValidator,
+    duplicateGuardEnabled: merged.duplicateGuard.enabled,
+    pixelTracking: merged.pixelTracking,
+    bdPhoneValidator: merged.bdPhoneValidator,
     whatsappConfirm: {
-      enabled: plugins.whatsappConfirm.enabled,
-      redirectAfterOrder: plugins.whatsappConfirm.redirectAfterOrder,
+      enabled: merged.whatsappConfirm.enabled,
+      redirectAfterOrder: merged.whatsappConfirm.redirectAfterOrder,
     },
-    stickyOrderBar: plugins.stickyOrderBar,
+    stickyOrderBar: merged.stickyOrderBar,
+    promoBanner: merged.promoBanner,
+    couponCode: {
+      enabled: merged.couponCode.enabled,
+      code: merged.couponCode.code,
+      discountType: merged.couponCode.discountType,
+      discountValue: merged.couponCode.discountValue,
+      minOrderAmount: merged.couponCode.minOrderAmount,
+      helperText: merged.couponCode.helperText,
+    },
+    urgencyAlerts: merged.urgencyAlerts,
   };
 }
 
@@ -542,34 +661,24 @@ async function sendSingleTelegramChat(
   };
 }
 
-export async function dispatchTelegramNotification(
-  plugins: PluginSettings,
+export async function sendTestTelegramBot(
+  token: string,
+  rawChatId: string,
   text: string
 ): Promise<{ ok: boolean; error?: string }> {
-  const token =
-    process.env.TELEGRAM_BOT_TOKEN?.trim() ||
-    plugins.telegram.botToken?.trim() ||
-    '';
-  const rawChatIds =
-    plugins.telegram.chatId?.trim() ||
-    process.env.TELEGRAM_CHAT_ID?.trim() ||
-    '';
-
-  const chatIds = rawChatIds
+  const chatIds = rawChatId
     .split(',')
     .map((id) => id.trim())
     .filter(Boolean);
-
-  if (!token || chatIds.length === 0) {
+  if (!token.trim() || chatIds.length === 0) {
     return {
       ok: false,
-      error: 'Telegram Bot Token and Chat ID must both be configured.',
+      error: 'Telegram Bot Token এবং Chat ID উভয়ই দিতে হবে।',
     };
   }
-
   try {
     const results = await Promise.all(
-      chatIds.map((id) => sendSingleTelegramChat(token, id, text))
+      chatIds.map((id) => sendSingleTelegramChat(token.trim(), id, text))
     );
     const failed = results.find((r) => !r.ok);
     if (failed && results.every((r) => !r.ok)) {
@@ -580,6 +689,280 @@ export async function dispatchTelegramNotification(
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Network error sending Telegram message',
+    };
+  }
+}
+
+export async function dispatchTelegramNotification(
+  plugins: PluginSettings,
+  text: string,
+  options?: { isStatusChange?: boolean }
+): Promise<{ ok: boolean; error?: string }> {
+  const merged = mergePluginsWithDefaults(plugins);
+  const targets: Array<{ token: string; chatId: string }> = [];
+
+  const primaryToken =
+    process.env.TELEGRAM_BOT_TOKEN?.trim() ||
+    merged.telegram.botToken?.trim() ||
+    '';
+  const primaryRawChatIds =
+    merged.telegram.chatId?.trim() ||
+    process.env.TELEGRAM_CHAT_ID?.trim() ||
+    '';
+  const includePrimary = !options?.isStatusChange || merged.telegram.notifyOnStatusChange;
+  if (includePrimary && primaryToken && primaryRawChatIds) {
+    for (const id of primaryRawChatIds.split(',').map((s) => s.trim()).filter(Boolean)) {
+      targets.push({ token: primaryToken, chatId: id });
+    }
+  }
+
+  for (const bot of merged.telegram.extraBots || []) {
+    if (!bot.enabled) continue;
+    if (options?.isStatusChange && !bot.notifyOnStatusChange) continue;
+    const tok = bot.botToken?.trim() || '';
+    const cids = bot.chatId?.trim() || '';
+    if (!tok || !cids) continue;
+    for (const id of cids.split(',').map((s) => s.trim()).filter(Boolean)) {
+      targets.push({ token: tok, chatId: id });
+    }
+  }
+
+  if (targets.length === 0) {
+    return {
+      ok: false,
+      error: 'Telegram Bot Token and Chat ID must both be configured.',
+    };
+  }
+
+  try {
+    const results = await Promise.all(
+      targets.map((t) => sendSingleTelegramChat(t.token, t.chatId, text))
+    );
+    const failed = results.find((r) => !r.ok);
+    if (failed && results.every((r) => !r.ok)) {
+      return { ok: false, error: failed.error };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error sending Telegram message',
+    };
+  }
+}
+
+export function isSafeExternalWebhookUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host === '::1' ||
+      host.startsWith('127.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      host === '0.0.0.0'
+    ) {
+      return false;
+    }
+    const m172 = /^172\.(\d+)\./.exec(host);
+    if (m172) {
+      const oct = Number(m172[1]);
+      if (oct >= 16 && oct <= 31) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function formatIntlWhatsappPhone(raw: string): string {
+  const digits = raw.replace(/[^\d]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('01') && digits.length === 11) {
+    return `88${digits}`;
+  }
+  return digits;
+}
+
+async function sendSingleWhatsappMessage(
+  plugins: PluginSettings,
+  recipientPhone: string,
+  text: string,
+  metadata?: { order?: Order; event?: string }
+): Promise<{ ok: boolean; error?: string }> {
+  const wa = mergePluginsWithDefaults(plugins).whatsappApi;
+  const intlPhone = formatIntlWhatsappPhone(recipientPhone);
+  if (!intlPhone || intlPhone.length < 10) {
+    return { ok: false, error: 'সঠিক হোয়াটসঅ্যাপ নাম্বার পাওয়া যায়নি।' };
+  }
+
+  if (wa.provider === 'callmebot') {
+    const apiKey =
+      process.env.WHATSAPP_API_KEY?.trim() || wa.apiKey?.trim() || '';
+    if (!apiKey) {
+      return { ok: false, error: 'CallMeBot API Key সেট করা নেই।' };
+    }
+    const endpoint = `https://api.callmebot.com/whatsapp.php?phone=${encodeURIComponent(
+      intlPhone
+    )}&text=${encodeURIComponent(text)}&apikey=${encodeURIComponent(apiKey)}`;
+    const response = await fetch(endpoint, { method: 'GET' });
+    const bodyText = await response.text();
+    if (!response.ok || /error|invalid|not registered/i.test(bodyText)) {
+      return {
+        ok: false,
+        error: bodyText.slice(0, 180) || `CallMeBot HTTP ${response.status}`,
+      };
+    }
+    return { ok: true };
+  }
+
+  if (wa.provider === 'cloud-api') {
+    const phoneNumberId = wa.phoneNumberId?.trim() || '';
+    const accessToken =
+      process.env.WHATSAPP_ACCESS_TOKEN?.trim() || wa.accessToken?.trim() || '';
+    if (!phoneNumberId || !accessToken) {
+      return {
+        ok: false,
+        error: 'Meta WhatsApp Cloud API Phone Number ID এবং Access Token প্রয়োজন।',
+      };
+    }
+    const endpoint = `https://graph.facebook.com/v20.0/${encodeURIComponent(
+      phoneNumberId
+    )}/messages`;
+    const templateName = wa.templateName?.trim();
+    const payload = templateName
+      ? {
+          messaging_product: 'whatsapp',
+          to: intlPhone,
+          type: 'template',
+          template: {
+            name: templateName,
+            language: { code: wa.templateLanguage?.trim() || 'en' },
+          },
+        }
+      : {
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: intlPhone,
+          type: 'text',
+          text: {
+            preview_url: false,
+            body: text,
+          },
+        };
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = (await response.json()) as {
+      error?: { message?: string };
+      messages?: Array<{ id?: string }>;
+    };
+    if (!response.ok || data.error) {
+      return {
+        ok: false,
+        error: data.error?.message || `Meta Cloud API HTTP ${response.status}`,
+      };
+    }
+    return { ok: true };
+  }
+
+  // Custom Gateway / Webhook provider
+  const webhookUrl = wa.webhookUrl?.trim() || '';
+  if (!isSafeExternalWebhookUrl(webhookUrl)) {
+    return {
+      ok: false,
+      error: 'সঠিক ও নিরাপদ Custom WhatsApp Webhook URL দিন (https://...)।',
+    };
+  }
+  const apiKey =
+    process.env.WHATSAPP_API_KEY?.trim() || wa.apiKey?.trim() || '';
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+    headers['x-api-key'] = apiKey;
+  }
+  const response = await fetch(webhookUrl, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      event: metadata?.event || 'whatsapp_notification',
+      recipientPhone: intlPhone,
+      message: text,
+      order: metadata?.order || null,
+      sentAt: new Date().toISOString(),
+    }),
+  });
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    return {
+      ok: false,
+      error: errText.slice(0, 180) || `Webhook HTTP ${response.status}`,
+    };
+  }
+  return { ok: true };
+}
+
+export async function dispatchWhatsappNotification(
+  plugins: PluginSettings,
+  text: string,
+  options?: {
+    recipients?: string[];
+    order?: Order;
+    event?: string;
+  }
+): Promise<{ ok: boolean; error?: string }> {
+  const wa = mergePluginsWithDefaults(plugins).whatsappApi;
+  const targets =
+    options?.recipients && options.recipients.length > 0
+      ? options.recipients
+      : wa.adminPhone
+          .split(',')
+          .map((p) => p.trim())
+          .filter(Boolean);
+
+  if (targets.length === 0) {
+    return {
+      ok: false,
+      error: 'হোয়াটসঅ্যাপ রিসিভার নাম্বার কনফিগার করা নেই।',
+    };
+  }
+
+  try {
+    const results = await Promise.all(
+      targets.map((phone) =>
+        sendSingleWhatsappMessage(plugins, phone, text, {
+          order: options?.order,
+          event: options?.event,
+        })
+      )
+    );
+    const failed = results.find((r) => !r.ok);
+    if (failed && results.every((r) => !r.ok)) {
+      return { ok: false, error: failed.error };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Network error sending WhatsApp notification',
     };
   }
 }

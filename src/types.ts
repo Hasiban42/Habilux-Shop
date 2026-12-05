@@ -209,7 +209,23 @@ export interface Order {
   adminNote: string;
   telegramStatus: 'sent' | 'failed' | 'disabled';
   telegramError?: string;
+  whatsappStatus?: 'sent' | 'failed' | 'disabled';
+  whatsappError?: string;
+  couponCode?: string;
+  couponDiscount?: number;
   createdAt: string;
+}
+
+export interface ExtraTelegramBot {
+  id: string;
+  label: string;
+  enabled: boolean;
+  botToken?: string;
+  botTokenConfigured?: boolean;
+  botTokenPreview?: string;
+  clearBotToken?: boolean;
+  chatId: string;
+  notifyOnStatusChange: boolean;
 }
 
 export interface TelegramPluginConfig {
@@ -217,9 +233,35 @@ export interface TelegramPluginConfig {
   botToken?: string;
   botTokenConfigured?: boolean;
   botTokenPreview?: string;
+  clearBotToken?: boolean;
   chatId: string;
   customTemplate: string;
   notifyOnStatusChange: boolean;
+  extraBots?: ExtraTelegramBot[];
+}
+
+export type WhatsappApiProvider = 'callmebot' | 'cloud-api' | 'webhook';
+
+export interface WhatsappApiPluginConfig {
+  enabled: boolean;
+  provider: WhatsappApiProvider;
+  adminPhone: string;
+  phoneNumberId?: string;
+  accessToken?: string;
+  accessTokenConfigured?: boolean;
+  accessTokenPreview?: string;
+  clearAccessToken?: boolean;
+  apiKey?: string;
+  apiKeyConfigured?: boolean;
+  apiKeyPreview?: string;
+  clearApiKey?: boolean;
+  webhookUrl?: string;
+  templateName?: string;
+  templateLanguage?: string;
+  notifyAdminOnOrder: boolean;
+  notifyCustomerOnOrder: boolean;
+  notifyOnStatusChange: boolean;
+  customTemplate: string;
 }
 
 export interface DuplicateGuardConfig {
@@ -254,13 +296,60 @@ export interface StickyOrderBarConfig {
   label: string;
 }
 
+export interface OrderConsolidatorConfig {
+  enabled: boolean;
+  mergeSamePhone: boolean;
+  defaultStatusScope: 'pending-confirmed' | 'active' | 'all';
+  includeAddonsInPacking: boolean;
+}
+
+export interface PromoBannerConfig {
+  enabled: boolean;
+  text: string;
+  bgColor: string;
+  textColor: string;
+  showFreeShippingProgress: boolean;
+}
+
+export interface CouponCodeConfig {
+  enabled: boolean;
+  code: string;
+  discountType: 'fixed' | 'percent';
+  discountValue: number;
+  minOrderAmount: number;
+  helperText: string;
+}
+
+export interface UrgencyAlertsConfig {
+  enabled: boolean;
+  lowStockThreshold: number;
+  lowStockLabel: string;
+  liveOrderToastEnabled: boolean;
+}
+
+export interface GoogleSheetsPluginConfig {
+  enabled: boolean;
+  defaultSpreadsheetId: string;
+  defaultSpreadsheetTitle: string;
+  includeSummaryTab: boolean;
+  includeCourierTab: boolean;
+  lastExportedAt?: string;
+  lastSpreadsheetUrl?: string;
+}
+
 export interface PluginSettings {
   telegram: TelegramPluginConfig;
+  whatsappApi: WhatsappApiPluginConfig;
   duplicateGuard: DuplicateGuardConfig;
   pixelTracking: PixelTrackingConfig;
   bdPhoneValidator: BdPhoneValidatorConfig;
   whatsappConfirm: WhatsappConfirmConfig;
   stickyOrderBar: StickyOrderBarConfig;
+  orderConsolidator: OrderConsolidatorConfig;
+  promoBanner: PromoBannerConfig;
+  couponCode: CouponCodeConfig;
+  urgencyAlerts: UrgencyAlertsConfig;
+  googleSheetsExport: GoogleSheetsPluginConfig;
 }
 
 export interface PublicPluginConfig {
@@ -272,6 +361,16 @@ export interface PublicPluginConfig {
     redirectAfterOrder: boolean;
   };
   stickyOrderBar: StickyOrderBarConfig;
+  promoBanner: PromoBannerConfig;
+  couponCode: {
+    enabled: boolean;
+    code: string;
+    discountType: 'fixed' | 'percent';
+    discountValue: number;
+    minOrderAmount: number;
+    helperText: string;
+  };
+  urgencyAlerts: UrgencyAlertsConfig;
 }
 
 export type AdminRole = 'owner' | 'admin' | 'co-admin' | 'order-manager';
@@ -279,12 +378,15 @@ export type AdminRole = 'owner' | 'admin' | 'co-admin' | 'order-manager';
 export interface AdminUser {
   id: string;
   name: string;
+  phone?: string;
   email: string;
   role: 'admin' | 'co-admin' | 'order-manager';
   status: 'pending' | 'active' | 'suspended';
+  authType?: 'gmail' | 'both';
   note?: string;
   createdAt: string;
   approvedAt?: string;
+  accessExpiresAt?: string | null;
 }
 
 export type TrashItemType = 'order' | 'page' | 'team-user';
@@ -321,8 +423,12 @@ export interface AdminDashboardPayload {
   highlightOffers?: HighlightOffer[];
   plugins: PluginSettings;
   envPasscodeActive: boolean;
+  ownerEmail?: string;
+  ownerPasswordSet?: boolean;
   currentRole: AdminRole;
   currentUserName: string;
+  currentUserEmail?: string;
+  currentAccessExpiresAt?: string | null;
   adminUsers?: AdminUser[];
   trash?: TrashItem[];
   databaseSummary?: DatabaseSummary;

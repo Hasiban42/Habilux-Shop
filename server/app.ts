@@ -8,24 +8,31 @@ import {
   clearAdminAccessVault,
   createInitialState,
   dispatchTelegramNotification,
+  dispatchWhatsappNotification,
   formatTelegramMessage,
   getDatabaseSummary,
+  getOwnerEmail,
   getPageUndoCounts,
   hashPassword,
+  isSafeExternalWebhookUrl,
   isServerlessRuntime,
   loadDb,
   loadSessions,
+  mergePluginsWithDefaults,
   mutateDb,
+  PRIMARY_OWNER_EMAIL,
   pushPageRevisionSnapshot,
   sanitizePluginsForAdmin,
   sanitizePluginsForPublic,
   saveDb,
   saveSessions,
+  sendTestTelegramBot,
   type StoredAdminSession,
   type StoredAdminUser,
   type StoredTrashItem,
   verifyPassword,
 } from './store';
+import firebaseConfig from '../firebase-applet-config.json';
 import {
   getDefaultAvatarForReviewer,
   inferGenderFromName,
@@ -68,12 +75,102 @@ function ensureUploadsDir() {
   }
 }
 
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function getGoogleFirebaseCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedGoogleCerts && now < cachedGoogleCerts.expiresAt) {
+    return cachedGoogleCerts.certs;
+  }
+  const response = await fetch(GOOGLE_CERTS_URL);
+  if (!response.ok) {
+    throw new Error('Failed to fetch Google authentication certificates.');
+  }
+  const cacheControl = response.headers.get('cache-control') || '';
+  const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
+  const ttlMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : 1800_000;
+  const certs = (await response.json()) as Record<string, string>;
+  cachedGoogleCerts = { certs, expiresAt: now + ttlMs };
+  return certs;
+}
+
+async function verifyFirebaseGoogleIdToken(
+  idToken: string
+): Promise<{ email: string; name: string } | null> {
+  const token = String(idToken || '').trim();
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+  if (!headerB64 || !payloadB64 || !sigB64) return null;
+
+  try {
+    const header = JSON.parse(
+      Buffer.from(headerB64, 'base64url').toString('utf8')
+    ) as { alg?: string; kid?: string };
+    const payload = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8')
+    ) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      iat?: number;
+      exp?: number;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+    };
+
+    if (header.alg !== 'RS256' || !header.kid) return null;
+
+    const projectId =
+      process.env.FIREBASE_PROJECT_ID?.trim() || firebaseConfig.projectId;
+    if (!projectId) return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      payload.aud !== projectId ||
+      payload.iss !== `https://securetoken.google.com/${projectId}` ||
+      !payload.sub ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= nowSec ||
+      typeof payload.iat !== 'number' ||
+      payload.iat > nowSec + 300 ||
+      payload.email_verified !== true ||
+      typeof payload.email !== 'string'
+    ) {
+      return null;
+    }
+
+    const certs = await getGoogleFirebaseCerts();
+    const cert = certs[header.kid];
+    if (!cert) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    const sigBuffer = Buffer.from(sigB64, 'base64url');
+    if (!verifier.verify(cert, sigBuffer)) {
+      return null;
+    }
+
+    const email = payload.email.trim().toLowerCase();
+    if (!email || !email.includes('@')) return null;
+    return {
+      email,
+      name: String(payload.name || '').trim(),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function getSessionSigningSecret(): string {
   const db = loadDb();
   const seed =
     process.env.SESSION_SECRET?.trim() ||
+    db.sessionSecret ||
     process.env.ADMIN_PASSCODE?.trim() ||
-    db.adminPasswordHash ||
     'habilux-studio-default-session-secret';
   return crypto.createHash('sha256').update(seed).digest('hex');
 }
@@ -85,6 +182,23 @@ function signSessionToken(session: AdminSession): string {
     .update(payload)
     .digest('base64url');
   return `${payload}.${sig}`;
+}
+
+function isMemberAccessExpired(member: StoredAdminUser): boolean {
+  if (!member.accessExpiresAt) return false;
+  const expiresMs = Date.parse(member.accessExpiresAt);
+  if (!Number.isFinite(expiresMs)) return false;
+  return Date.now() > expiresMs;
+}
+
+function computeAccessExpiryIso(rawMinutes: unknown): string | null {
+  if (rawMinutes === null || rawMinutes === undefined || rawMinutes === '' || rawMinutes === 0) {
+    return null;
+  }
+  const mins = Number(rawMinutes);
+  if (!Number.isFinite(mins) || mins <= 0) return null;
+  const clampedMins = Math.min(525600, Math.max(1, Math.round(mins)));
+  return new Date(Date.now() + clampedMins * 60_000).toISOString();
 }
 
 function verifySignedSessionToken(token: string): AdminSession | null {
@@ -115,12 +229,17 @@ function verifySignedSessionToken(token: string): AdminSession | null {
     const db = loadDb();
     if (parsed.userId) {
       const member = (db.adminUsers || []).find((u) => u.id === parsed.userId);
-      if (!member || member.status !== 'active' || member.role !== parsed.role) {
+      if (
+        !member ||
+        member.status !== 'active' ||
+        member.role !== parsed.role ||
+        isMemberAccessExpired(member)
+      ) {
         return null;
       }
     } else if (parsed.role === 'owner') {
-      const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
-      if (!envPasscode && !db.adminPasswordHash) {
+      const ownerEmail = getOwnerEmail(db);
+      if (parsed.email && parsed.email.toLowerCase() !== ownerEmail) {
         return null;
       }
     }
@@ -130,10 +249,19 @@ function verifySignedSessionToken(token: string): AdminSession | null {
   }
 }
 
-function createSessionToken(session: Omit<AdminSession, 'expiry'>): string {
+function createSessionToken(
+  session: Omit<AdminSession, 'expiry'>,
+  accessExpiresAt?: string | null
+): string {
+  const defaultExp = Date.now() + SESSION_TTL_MS;
+  const capExp = accessExpiresAt ? Date.parse(accessExpiresAt) : Number.NaN;
+  const expiry =
+    Number.isFinite(capExp) && capExp > Date.now()
+      ? Math.min(defaultExp, capExp)
+      : defaultExp;
   const fullSession: AdminSession = {
     ...session,
-    expiry: Date.now() + SESSION_TTL_MS,
+    expiry,
   };
   const token = signSessionToken(fullSession);
   activeSessions.set(token, fullSession);
@@ -146,6 +274,28 @@ function getValidSession(token: string | undefined): AdminSession | null {
   const cached = activeSessions.get(token);
   if (cached) {
     if (Date.now() > cached.expiry) {
+      activeSessions.delete(token);
+      saveSessions(activeSessions);
+      return null;
+    }
+    if (cached.userId) {
+      const db = loadDb();
+      const member = (db.adminUsers || []).find((u) => u.id === cached.userId);
+      if (
+        !member ||
+        member.status !== 'active' ||
+        member.role !== cached.role ||
+        isMemberAccessExpired(member)
+      ) {
+        activeSessions.delete(token);
+        saveSessions(activeSessions);
+        return null;
+      }
+    } else if (
+      cached.role === 'owner' &&
+      cached.email &&
+      cached.email.toLowerCase() !== getOwnerEmail()
+    ) {
       activeSessions.delete(token);
       saveSessions(activeSessions);
       return null;
@@ -209,8 +359,11 @@ function requireOwner(req: AuthenticatedRequest, res: Response, next: NextFuncti
 }
 
 function toPublicAdminUser(user: StoredAdminUser): AdminUser {
-  const { passwordHash: _ignored, ...rest } = user;
-  return rest;
+  const { passwordHash, ...rest } = user;
+  return {
+    ...rest,
+    authType: passwordHash ? 'both' : 'gmail',
+  };
 }
 
 function canAccessTrashType(role: AdminRole, type: TrashItemType): boolean {
@@ -720,8 +873,32 @@ export function createApp() {
       0
     );
 
-    const subtotalOffer = mainOfferSubtotal + addonOfferTotal;
-    const discountTotal = mainDiscountTotal + addonDiscountTotal;
+    const subtotalBeforeCoupon = mainOfferSubtotal + addonOfferTotal;
+    const rawCouponInput = String(body.couponCode || '').trim().toUpperCase();
+    const couponCfg = mergePluginsWithDefaults(db.plugins).couponCode;
+    let appliedCouponCode: string | undefined;
+    let couponDiscount = 0;
+
+    if (
+      couponCfg.enabled &&
+      rawCouponInput &&
+      couponCfg.code.trim().toUpperCase() === rawCouponInput &&
+      subtotalBeforeCoupon >= Math.max(0, Number(couponCfg.minOrderAmount) || 0)
+    ) {
+      appliedCouponCode = couponCfg.code.trim().toUpperCase();
+      if (couponCfg.discountType === 'percent') {
+        const pct = Math.min(100, Math.max(0, Number(couponCfg.discountValue) || 0));
+        couponDiscount = Math.round((subtotalBeforeCoupon * pct) / 100);
+      } else {
+        couponDiscount = Math.min(
+          subtotalBeforeCoupon,
+          Math.max(0, Math.round(Number(couponCfg.discountValue) || 0))
+        );
+      }
+    }
+
+    const subtotalOffer = Math.max(0, subtotalBeforeCoupon - couponDiscount);
+    const discountTotal = mainDiscountTotal + addonDiscountTotal + couponDiscount;
 
     let shippingFee =
       shippingZone === 'outside' ? page.shippingOutsideFee : page.shippingInsideFee;
@@ -773,6 +950,8 @@ export function createApp() {
       unitRegularPrice,
       unitOfferPrice,
       addonItems: addonItems.length > 0 ? addonItems : undefined,
+      couponCode: appliedCouponCode,
+      couponDiscount: couponDiscount > 0 ? couponDiscount : undefined,
       shippingZone,
       shippingLabel,
       shippingFee,
@@ -783,19 +962,25 @@ export function createApp() {
       status: 'pending',
       adminNote: '',
       telegramStatus: 'disabled',
+      whatsappStatus: 'disabled',
       createdAt: new Date().toISOString(),
     };
 
+    const pluginsSnapshot = mergePluginsWithDefaults(db.plugins);
     const shouldNotifyTg = Boolean(
-      db.plugins.telegram.enabled ||
+      pluginsSnapshot.telegram.enabled ||
         (process.env.TELEGRAM_BOT_TOKEN?.trim() &&
-          (db.plugins.telegram.chatId?.trim() || process.env.TELEGRAM_CHAT_ID?.trim()))
+          (pluginsSnapshot.telegram.chatId?.trim() || process.env.TELEGRAM_CHAT_ID?.trim()))
     );
-    const pluginsSnapshot = db.plugins;
+    const shouldNotifyWa = Boolean(
+      pluginsSnapshot.whatsappApi.enabled &&
+        (pluginsSnapshot.whatsappApi.notifyAdminOnOrder ||
+          pluginsSnapshot.whatsappApi.notifyCustomerOnOrder)
+    );
     const variantSku = variant.sku;
     const remainingStock = variant.stock;
 
-    // Commit order & stock immediately BEFORE async Telegram request so concurrent edits are never overwritten
+    // Commit order & stock immediately BEFORE async notifications so concurrent edits are never overwritten
     db.orders.unshift(newOrder);
     saveDb(db);
 
@@ -817,6 +1002,49 @@ export function createApp() {
       });
     }
 
+    if (shouldNotifyWa) {
+      const waCfg = pluginsSnapshot.whatsappApi;
+      const waResults: Array<{ ok: boolean; error?: string }> = [];
+
+      if (waCfg.notifyAdminOnOrder && waCfg.adminPhone.trim()) {
+        const adminMsg = formatTelegramMessage(waCfg.customTemplate, newOrder, {
+          sku: variantSku,
+          remainingStock,
+        });
+        waResults.push(
+          await dispatchWhatsappNotification(pluginsSnapshot, adminMsg, {
+            order: newOrder,
+            event: 'new_order_admin',
+          })
+        );
+      }
+
+      if (waCfg.notifyCustomerOnOrder) {
+        const customerMsg = `ধন্যবাদ ${newOrder.customerName}! ${newOrder.brandName}-এ আপনার অর্ডার #${newOrder.id} (${newOrder.variantName} × ${newOrder.quantity}) গ্রহণ করা হয়েছে। মোট বিল: ${newOrder.grandTotal}৳। শীঘ্রই আমাদের প্রতিনিধি আপনার সাথে যোগাযোগ করবেন।`;
+        waResults.push(
+          await dispatchWhatsappNotification(pluginsSnapshot, customerMsg, {
+            recipients: [newOrder.customerPhone],
+            order: newOrder,
+            event: 'new_order_customer',
+          })
+        );
+      }
+
+      if (waResults.length > 0) {
+        const anyOk = waResults.some((r) => r.ok);
+        const firstErr = waResults.find((r) => !r.ok)?.error;
+        newOrder.whatsappStatus = anyOk ? 'sent' : 'failed';
+        newOrder.whatsappError = anyOk ? undefined : firstErr;
+        mutateDb((freshDb) => {
+          const savedOrder = freshDb.orders.find((o) => o.id === newOrder.id);
+          if (savedOrder) {
+            savedOrder.whatsappStatus = newOrder.whatsappStatus;
+            savedOrder.whatsappError = newOrder.whatsappError;
+          }
+        });
+      }
+    }
+
     res.status(201).json({ order: newOrder, updatedVariantStock: remainingStock });
   });
 
@@ -824,115 +1052,222 @@ export function createApp() {
   app.get('/api/admin/status', (req, res) => {
     const db = loadDb();
     const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
-    const configured = Boolean(envPasscode || db.adminPasswordHash);
+    const ownerEmail = getOwnerEmail(db);
+    const ownerPasswordSet = Boolean(db.adminPasswordHash || envPasscode);
     const session = getValidSession(extractBearerToken(req));
     res.json({
-      configured,
-      envPasscodeActive: Boolean(envPasscode),
+      configured: true,
+      ownerEmail,
+      ownerPasswordSet,
+      envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
       authenticated: Boolean(session),
       role: session?.role || null,
       userName: session?.userName || null,
+      email: session?.email || null,
     });
   });
 
-  // Admin Auth: One-time first-run password claim
-  app.post('/api/admin/setup', (req, res) => {
+  // Disabled insecure public password claim endpoint (Owner signs in via Gmail)
+  app.post('/api/admin/setup', (_req, res) => {
     const db = loadDb();
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
-    if (envPasscode || db.adminPasswordHash) {
-      res.status(403).json({
-        error: 'Admin password is already configured. Please log in instead.',
-      });
-      return;
-    }
-    const password = String(req.body?.password || '');
-    if (password.length < 6) {
-      res.status(400).json({
-        error: 'Password must be at least 6 characters long.',
-      });
-      return;
-    }
-    db.adminPasswordHash = hashPassword(password);
-    saveDb(db);
-    const token = createSessionToken({ role: 'owner', userName: 'Store Owner' });
-    res.json({ token, role: 'owner', userName: 'Store Owner' });
+    const ownerEmail = getOwnerEmail(db);
+    res.status(403).json({
+      error: `পাবলিক সেটআপ বন্ধ করা হয়েছে। ওনার জিমেইল (${ownerEmail}) দিয়ে Google Sign-In করুন।`,
+    });
   });
 
-  // Admin Auth: Login (supports Owner password OR Team Member email + password)
+  // Admin Auth: Verified Google (Gmail) Login for Owner & Authorized Team Members
+  app.post('/api/admin/login/google', async (req, res) => {
+    const idToken = String(req.body?.idToken || '').trim();
+    if (!idToken) {
+      res.status(400).json({ error: 'Google লগইন টোকেন পাওয়া যায়নি।' });
+      return;
+    }
+
+    const verified = await verifyFirebaseGoogleIdToken(idToken);
+    if (!verified) {
+      res.status(401).json({
+        error: 'Google অ্যাকাউন্ট যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
+      });
+      return;
+    }
+
+    const db = loadDb();
+    const ownerEmail = getOwnerEmail(db);
+
+    if (verified.email === ownerEmail) {
+      const displayName = verified.name || 'Store Owner';
+      const token = createSessionToken({
+        role: 'owner',
+        userName: displayName,
+        email: ownerEmail,
+      });
+      res.json({
+        token,
+        role: 'owner',
+        userName: displayName,
+        email: ownerEmail,
+      });
+      return;
+    }
+
+    const member = (db.adminUsers || []).find(
+      (u) => u.email.toLowerCase() === verified.email
+    );
+    if (!member) {
+      res.status(403).json({
+        error: `এই জিমেইল (${verified.email}) অনুমোদিত নয়। শুধুমাত্র ওনার জিমেইল (${ownerEmail}) অথবা ওনার প্যানেল থেকে অনুমোদিত টিম জিমেইল দিয়ে লগইন করা যাবে।`,
+      });
+      return;
+    }
+    if (member.status === 'pending') {
+      res.status(403).json({
+        error: 'আপনার অ্যাডমিন অ্যাক্সেস এখনো ওনার কর্তৃক অনুমোদিত হয়নি।',
+      });
+      return;
+    }
+    if (member.status === 'suspended') {
+      res.status(403).json({
+        error: 'আপনার অ্যাডমিন অ্যাক্সেস সাময়িকভাবে বন্ধ রাখা হয়েছে।',
+      });
+      return;
+    }
+    if (isMemberAccessExpired(member)) {
+      res.status(403).json({
+        error: 'আপনার অ্যাক্সেসের নির্ধারিত সময় শেষ হয়ে গেছে। পুনরায় অ্যাক্সেসের জন্য ওনারের সাথে যোগাযোগ করুন।',
+      });
+      return;
+    }
+
+    const token = createSessionToken(
+      {
+        role: member.role,
+        userId: member.id,
+        userName: member.name,
+        email: member.email,
+      },
+      member.accessExpiresAt
+    );
+    res.json({
+      token,
+      role: member.role,
+      userName: member.name,
+      email: member.email,
+      accessExpiresAt: member.accessExpiresAt || null,
+    });
+  });
+
+  // Admin Auth: Manual Login (Requires Gmail + Password for Owner or Team Member)
   app.post('/api/admin/login', (req, res) => {
     const db = loadDb();
     const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+    const ownerEmail = getOwnerEmail(db);
     const emailInput = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
+
+    if (!emailInput) {
+      res.status(400).json({ error: 'আপনার জিমেইল দিন।' });
+      return;
+    }
     if (!password) {
       res.status(400).json({ error: 'পাসওয়ার্ড দিন।' });
       return;
     }
 
-    // Team Member Login when email/username is provided
-    if (emailInput) {
-      const users = db.adminUsers || [];
-      const member = users.find((u) => u.email.toLowerCase() === emailInput);
-      if (!member || !verifyPassword(password, member.passwordHash)) {
-        res.status(401).json({ error: 'ইমেইল অথবা পাসওয়ার্ড সঠিক নয়।' });
-        return;
-      }
-      if (member.status === 'pending') {
+    if (emailInput === ownerEmail) {
+      let valid = false;
+      if (db.adminPasswordHash) {
+        valid = verifyPassword(password, db.adminPasswordHash);
+      } else if (envPasscode) {
+        const a = Buffer.from(password, 'utf8');
+        const b = Buffer.from(envPasscode, 'utf8');
+        valid = a.length === b.length && crypto.timingSafeEqual(a, b);
+      } else {
         res.status(403).json({
-          error: 'আপনার অ্যাডমিন অ্যাক্সেস রিকোয়েস্ট এখনো ওনার কর্তৃক অ্যাপ্রুভ হয়নি।',
+          error:
+            'ওনার ম্যানুয়াল পাসওয়ার্ড এখনো সেট করা হয়নি। প্রথমে Google (Gmail) দিয়ে সাইন ইন করে ওনার অ্যাডমিন প্যানেল থেকে পাসওয়ার্ড সেট করুন।',
         });
         return;
       }
-      if (member.status === 'suspended') {
-        res.status(403).json({
-          error: 'আপনার অ্যাডমিন অ্যাক্সেস সাময়িকভাবে বন্ধ রাখা হয়েছে।',
-        });
+
+      if (!valid) {
+        res.status(401).json({ error: 'জিমেইল অথবা পাসওয়ার্ড সঠিক নয়।' });
         return;
       }
+
       const token = createSessionToken({
+        role: 'owner',
+        userName: 'Store Owner',
+        email: ownerEmail,
+      });
+      res.json({
+        token,
+        role: 'owner',
+        userName: 'Store Owner',
+        email: ownerEmail,
+      });
+      return;
+    }
+
+    const users = db.adminUsers || [];
+    const member = users.find((u) => u.email.toLowerCase() === emailInput);
+    if (!member) {
+      res.status(403).json({
+        error: `এই জিমেইল (${emailInput}) অনুমোদিত নয়। শুধুমাত্র ওনার জিমেইল অথবা ওনার প্যানেল থেকে অনুমোদিত টিম জিমেইল দিয়ে লগইন করা যাবে।`,
+      });
+      return;
+    }
+    if (!member.passwordHash) {
+      res.status(401).json({
+        error:
+          'এই অ্যাকাউন্টে ম্যানুয়াল পাসওয়ার্ড সেট করা নেই। অনুগ্রহ করে "Sign in with Google" ব্যবহার করুন।',
+      });
+      return;
+    }
+    if (!verifyPassword(password, member.passwordHash)) {
+      res.status(401).json({ error: 'জিমেইল অথবা পাসওয়ার্ড সঠিক নয়।' });
+      return;
+    }
+    if (member.status === 'pending') {
+      res.status(403).json({
+        error: 'আপনার অ্যাডমিন অ্যাক্সেস এখনো ওনার কর্তৃক অনুমোদিত হয়নি।',
+      });
+      return;
+    }
+    if (member.status === 'suspended') {
+      res.status(403).json({
+        error: 'আপনার অ্যাডমিন অ্যাক্সেস সাময়িকভাবে বন্ধ রাখা হয়েছে।',
+      });
+      return;
+    }
+    if (isMemberAccessExpired(member)) {
+      res.status(403).json({
+        error: 'আপনার অ্যাক্সেসের নির্ধারিত সময় শেষ হয়ে গেছে। পুনরায় অ্যাক্সেসের জন্য ওনারের সাথে যোগাযোগ করুন।',
+      });
+      return;
+    }
+    const token = createSessionToken(
+      {
         role: member.role,
         userId: member.id,
         userName: member.name,
         email: member.email,
-      });
-      res.json({ token, role: member.role, userName: member.name });
-      return;
-    }
-
-    // Primary Store Owner Login
-    let valid = false;
-    if (envPasscode) {
-      const a = Buffer.from(password, 'utf8');
-      const b = Buffer.from(envPasscode, 'utf8');
-      valid = a.length === b.length && crypto.timingSafeEqual(a, b);
-    } else if (db.adminPasswordHash) {
-      valid = verifyPassword(password, db.adminPasswordHash);
-    } else {
-      res.status(400).json({ error: 'Admin password is not configured yet.' });
-      return;
-    }
-
-    if (!valid) {
-      res.status(401).json({ error: 'পাসওয়ার্ড সঠিক নয়।' });
-      return;
-    }
-
-    const token = createSessionToken({ role: 'owner', userName: 'Store Owner' });
-    res.json({ token, role: 'owner', userName: 'Store Owner' });
+      },
+      member.accessExpiresAt
+    );
+    res.json({
+      token,
+      role: member.role,
+      userName: member.name,
+      email: member.email,
+      accessExpiresAt: member.accessExpiresAt || null,
+    });
   });
 
-  // Public on /admin gate: Submit a Team Admin Access Request (requires Owner approval)
-  app.post('/api/admin/team/request', async (req, res) => {
-    const db = loadDb();
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
-    if (!envPasscode && !db.adminPasswordHash) {
-      res.status(400).json({
-        error: 'প্রথমে মূল ওনারকে অ্যাডমিন পাসওয়ার্ড সেট করতে হবে।',
-      });
-      return;
-    }
-
+  // Team Access Request: Team members submit Name, Mobile, Gmail, Password for Owner approval
+  app.post('/api/admin/team/request', (req, res) => {
     const name = String(req.body?.name || '').trim();
+    const phone = normalizePhone(String(req.body?.phone || ''));
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
     const note = String(req.body?.note || '').trim().slice(0, 200);
@@ -941,8 +1276,12 @@ export function createApp() {
       res.status(400).json({ error: 'আপনার সঠিক নাম লিখুন।' });
       return;
     }
-    if (!email || email.length < 4 || /\s/.test(email)) {
-      res.status(400).json({ error: 'সঠিক জিমেইল বা ইউজারনেম লিখুন।' });
+    if (phone.length < 6 || phone.length > 16) {
+      res.status(400).json({ error: 'সঠিক মোবাইল নাম্বার দিন।' });
+      return;
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'বৈধ জিমেইল অ্যাড্রেস দিন।' });
       return;
     }
     if (password.length < 6) {
@@ -950,52 +1289,57 @@ export function createApp() {
       return;
     }
 
-    const outcome = mutateDb((freshDb) => {
-      const users = freshDb.adminUsers || [];
-      if (users.some((u) => u.email.toLowerCase() === email)) {
+    const result = mutateDb((db) => {
+      if (email === getOwnerEmail(db)) {
+        return { errorStatus: 400, error: 'ওনার জিমেইল দিয়ে আলাদা রিকোয়েস্টের প্রয়োজন নেই। সরাসরি লগইন করুন।' };
+      }
+      const users = db.adminUsers || [];
+      const existing = users.find((u) => u.email.toLowerCase() === email);
+      if (existing) {
+        if (existing.status === 'pending') {
+          return {
+            errorStatus: 409,
+            error: 'এই জিমেইল দিয়ে আগেই একটি অ্যাক্সেস রিকোয়েস্ট পাঠানো হয়েছে। ওনার অনুমোদনের অপেক্ষায় আছে।',
+          };
+        }
         return {
-          ok: false as const,
-          errorStatus: 409 as const,
-          error: 'এই জিমেইল/ইউজারনেম দিয়ে আগেই একটি অ্যাক্সেস রিকোয়েস্ট বা অ্যাকাউন্ট রয়েছে।',
+          errorStatus: 409,
+          error: 'এই জিমেইলে ইতিমধ্যে একটি টিম অ্যাকাউন্ট রয়েছে। সরাসরি লগইন করুন বা ওনারের সাথে যোগাযোগ করুন।',
         };
       }
-      if (users.filter((u) => u.status === 'pending').length >= 25) {
+      const pendingCount = users.filter((u) => u.status === 'pending').length;
+      if (pendingCount >= 50) {
         return {
-          ok: false as const,
-          errorStatus: 429 as const,
-          error: 'অনেকগুলো পেন্ডিং রিকোয়েস্ট রয়েছে। ওনারকে পুরোনো রিকোয়েস্টগুলো যাচাই করতে বলুন।',
+          errorStatus: 429,
+          error: 'অনেকগুলো রিকোয়েস্ট অপেক্ষমাণ রয়েছে। অনুগ্রহ করে ওনারের সাথে যোগাযোগ করুন।',
         };
       }
-      const newUser: StoredAdminUser = {
+
+      const created: StoredAdminUser = {
         id: `adm-${crypto.randomBytes(4).toString('hex')}`,
         name,
+        phone,
         email,
         role: 'co-admin',
         status: 'pending',
         note,
         passwordHash: hashPassword(password),
         createdAt: new Date().toISOString(),
+        accessExpiresAt: null,
       };
-      freshDb.adminUsers = [newUser, ...users];
-      return { ok: true as const, plugins: freshDb.plugins };
+      db.adminUsers = [created, ...users];
+      return { ok: true as const };
     });
 
-    if (!outcome.ok) {
-      res.status(outcome.errorStatus).json({ error: outcome.error });
+    if ('error' in result) {
+      res.status(result.errorStatus ?? 400).json({ error: result.error });
       return;
-    }
-
-    if (outcome.plugins.telegram.enabled) {
-      await dispatchTelegramNotification(
-        outcome.plugins,
-        `🔐 *নতুন অ্যাডমিন অ্যাক্সেস রিকোয়েস্ট!*\n• নাম: ${name}\n• ইমেইল/আইডি: ${email}${note ? `\n• নোট: ${note}` : ''}\n\nঅ্যাডমিন প্যানেলের *Security & Access* ট্যাব থেকে Approve বা Reject করুন।`
-      );
     }
 
     res.status(201).json({
       ok: true,
       message:
-        'আপনার অ্যাডমিন অ্যাক্সেস রিকোয়েস্ট পাঠানো হয়েছে। মূল ওনার অ্যাপ্রুভ করলে আপনি আপনার ইমেইল ও পাসওয়ার্ড দিয়ে লগইন করতে পারবেন।',
+        'আপনার অ্যাক্সেস রিকোয়েস্ট ওনারের কাছে পাঠানো হয়েছে! ওনার এক্সেপ্ট করলে আপনার জিমেইল ও পাসওয়ার্ড (অথবা Google Sign-In) দিয়ে লগইন করতে পারবেন।',
     });
   });
 
@@ -1008,34 +1352,36 @@ export function createApp() {
     res.json({ ok: true });
   });
 
-  // Admin Auth: Change Password (Owner only)
+  // Admin Auth: Set Initial Manual Password (first time inside Owner panel) OR Change Password (Owner only)
   app.post('/api/admin/change-password', requireAdmin, requireOwner, (req, res) => {
+    const db = loadDb();
     const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
-    if (envPasscode) {
-      res.status(400).json({
-        error: 'Password is managed by ADMIN_PASSCODE environment secret.',
+    if (req.body?.clearManualPassword === true) {
+      db.adminPasswordHash = null;
+      saveDb(db);
+      res.json({
+        ok: true,
+        ownerPasswordSet: Boolean(envPasscode),
+        envPasscodeActive: Boolean(envPasscode),
       });
       return;
     }
+
     const currentPassword = String(req.body?.currentPassword || '');
     const newPassword = String(req.body?.newPassword || '');
     if (newPassword.length < 6) {
       res.status(400).json({
-        error: 'New password must be at least 6 characters long.',
+        error: 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।',
       });
       return;
     }
-    const db = loadDb();
-    if (
-      db.adminPasswordHash &&
-      !verifyPassword(currentPassword, db.adminPasswordHash)
-    ) {
-      res.status(401).json({ error: 'Current password is incorrect.' });
+    if (db.adminPasswordHash && !verifyPassword(currentPassword, db.adminPasswordHash)) {
+      res.status(401).json({ error: 'বর্তমান পাসওয়ার্ড সঠিক নয়।' });
       return;
     }
     db.adminPasswordHash = hashPassword(newPassword);
     saveDb(db);
-    res.json({ ok: true });
+    res.json({ ok: true, ownerPasswordSet: true, envPasscodeActive: false });
   });
 
   // Owner-Only: Selective Admin Panel Reset & Separate Landing Page Reset
@@ -1054,28 +1400,29 @@ export function createApp() {
       return;
     }
 
-    const password = String(req.body?.password || '');
-    if (!password) {
-      res.status(400).json({ error: 'নিরাপত্তার জন্য ওনার পাসওয়ার্ড দিন।' });
-      return;
-    }
-
     const db = loadDb();
     const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+    const password = String(req.body?.password || '');
+    const confirmPhrase = String(req.body?.confirmPhrase || '').trim().toUpperCase();
+    const hasOwnerPassword = Boolean(db.adminPasswordHash || envPasscode);
+
     let valid = false;
-    if (envPasscode) {
+    if (db.adminPasswordHash) {
+      valid = Boolean(password) && verifyPassword(password, db.adminPasswordHash);
+    } else if (envPasscode) {
       const a = Buffer.from(password, 'utf8');
       const b = Buffer.from(envPasscode, 'utf8');
-      valid = a.length === b.length && crypto.timingSafeEqual(a, b);
-    } else if (db.adminPasswordHash) {
-      valid = verifyPassword(password, db.adminPasswordHash);
+      valid = Boolean(password) && a.length === b.length && crypto.timingSafeEqual(a, b);
     } else {
-      res.status(400).json({ error: 'অ্যাডমিন পাসওয়ার্ড সেট করা নেই।' });
-      return;
+      valid = confirmPhrase === 'RESET';
     }
 
     if (!valid) {
-      res.status(401).json({ error: 'ওনার পাসওয়ার্ড সঠিক নয়।' });
+      res.status(401).json({
+        error: hasOwnerPassword
+          ? 'ওনার পাসওয়ার্ড সঠিক নয়।'
+          : 'নিশ্চিত করতে বক্সে ইংরেজিতে RESET লিখুন।',
+      });
       return;
     }
 
@@ -1118,7 +1465,7 @@ export function createApp() {
             orders: db.orders,
             highlightOffers: db.highlightOffers || [],
             plugins: sanitizePluginsForAdmin(db.plugins),
-            envPasscodeActive: Boolean(envPasscode),
+            envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
             currentRole: session.role,
             currentUserName: session.userName,
             adminUsers: (db.adminUsers || []).map(toPublicAdminUser),
@@ -1141,7 +1488,7 @@ export function createApp() {
           orders: db.orders,
           highlightOffers: db.highlightOffers || [],
           plugins: sanitizePluginsForAdmin(db.plugins),
-          envPasscodeActive: Boolean(envPasscode),
+          envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
           currentRole: session.role,
           currentUserName: session.userName,
           adminUsers: (db.adminUsers || []).map(toPublicAdminUser),
@@ -1166,7 +1513,7 @@ export function createApp() {
       trash: Boolean(rawTargets.trash),
       plugins: Boolean(rawTargets.plugins),
       team: Boolean(rawTargets.team),
-      ownerPassword: Boolean(rawTargets.ownerPassword) && !envPasscode,
+      ownerPassword: Boolean(rawTargets.ownerPassword) && Boolean(db.adminPasswordHash || !envPasscode),
     };
 
     if (
@@ -1260,9 +1607,12 @@ export function createApp() {
         orders: db.orders,
         highlightOffers: db.highlightOffers || [],
         plugins: sanitizePluginsForAdmin(db.plugins),
-        envPasscodeActive: Boolean(envPasscode),
+        envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
+        ownerEmail: getOwnerEmail(db),
+        ownerPasswordSet: Boolean(db.adminPasswordHash || envPasscode),
         currentRole: session.role,
         currentUserName: session.userName,
+        currentUserEmail: session.email || getOwnerEmail(db),
         adminUsers: (db.adminUsers || []).map(toPublicAdminUser),
         trash: (db.trash || []).map(sanitizeTrashItemForClient),
         databaseSummary: getDatabaseSummary(db),
@@ -1270,11 +1620,12 @@ export function createApp() {
     });
   });
 
-  // Owner-Only: Create Approved Team Member Directly
+  // Owner-Only: Create Approved Team Member Directly (Gmail-only OR Gmail + Password, Permanent OR Timed)
   app.post('/api/admin/team/users', requireAdmin, requireOwner, (req, res) => {
     const name = String(req.body?.name || '').trim();
+    const phone = normalizePhone(String(req.body?.phone || ''));
     const email = String(req.body?.email || '').trim().toLowerCase();
-    const password = String(req.body?.password || '');
+    const password = String(req.body?.password || '').trim();
     const role: AdminUser['role'] =
       req.body?.role === 'order-manager'
         ? 'order-manager'
@@ -1282,17 +1633,21 @@ export function createApp() {
           ? 'admin'
           : 'co-admin';
     const note = String(req.body?.note || '').trim().slice(0, 200);
+    const accessExpiresAt = computeAccessExpiryIso(req.body?.durationMinutes);
 
-    if (name.length < 2 || !email || email.length < 4 || /\s/.test(email)) {
-      res.status(400).json({ error: 'সঠিক নাম এবং ইমেইল/ইউজারনেম দিন।' });
+    if (name.length < 2 || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'সঠিক নাম এবং বৈধ জিমেইল অ্যাড্রেস দিন।' });
       return;
     }
-    if (password.length < 6) {
-      res.status(400).json({ error: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+    if (password && password.length < 6) {
+      res.status(400).json({ error: 'পাসওয়ার্ড দিলে তা কমপক্ষে ৬ অক্ষরের হতে হবে।' });
       return;
     }
 
     const result = mutateDb((db) => {
+      if (email === getOwnerEmail(db)) {
+        return { isOwnerEmail: true as const };
+      }
       const users = db.adminUsers || [];
       if (users.some((u) => u.email.toLowerCase() === email)) {
         return { conflict: true as const };
@@ -1301,28 +1656,62 @@ export function createApp() {
       const created: StoredAdminUser = {
         id: `adm-${crypto.randomBytes(4).toString('hex')}`,
         name,
+        phone: phone || undefined,
         email,
         role,
         status: 'active',
         note,
-        passwordHash: hashPassword(password),
+        passwordHash: password ? hashPassword(password) : undefined,
         createdAt: now,
         approvedAt: now,
+        accessExpiresAt,
       };
       db.adminUsers = [created, ...users];
       return { conflict: false as const, created };
     });
 
+    if ('isOwnerEmail' in result) {
+      res.status(400).json({
+        error: 'মূল ওনারের জিমেইল ইতিমধ্যেই সর্বোচ্চ ক্ষমতাসহ সংরক্ষিত আছে।',
+      });
+      return;
+    }
+
     if (result.conflict) {
-      res.status(409).json({ error: 'এই ইমেইল দিয়ে আগেই একজন অ্যাডমিন যুক্ত আছেন।' });
+      res.status(409).json({ error: 'এই জিমেইল দিয়ে আগেই একজন অ্যাডমিন যুক্ত আছেন।' });
       return;
     }
 
     res.status(201).json({ user: toPublicAdminUser(result.created) });
   });
 
-  // Owner-Only: Approve, Suspend, or Change Role for Team Member
+  // Owner-Only: Approve (with optional timed duration), Reject, Suspend, Change Role, or Update Password
   app.patch('/api/admin/team/users/:id', requireAdmin, requireOwner, (req, res) => {
+    const newPassword =
+      typeof req.body?.password === 'string' ? req.body.password.trim() : undefined;
+    if (newPassword && newPassword.length < 6) {
+      res.status(400).json({ error: 'পাসওয়ার্ড দিলে তা কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+      return;
+    }
+
+    if (req.body?.action === 'reject') {
+      const rejected = mutateDb((db) => {
+        const users = db.adminUsers || [];
+        const idx = users.findIndex((u) => u.id === req.params.id);
+        if (idx === -1) return false;
+        const [removed] = users.splice(idx, 1);
+        revokeUserSessions(removed.id);
+        db.adminUsers = users;
+        return true;
+      });
+      if (!rejected) {
+        res.status(404).json({ error: 'Admin user not found.' });
+        return;
+      }
+      res.json({ ok: true, rejected: true });
+      return;
+    }
+
     const updatedUser = mutateDb((db) => {
       const users = db.adminUsers || [];
       const target = users.find((u) => u.id === req.params.id);
@@ -1334,8 +1723,8 @@ export function createApp() {
         req.body?.status === 'suspended'
       ) {
         target.status = req.body.status;
-        if (target.status === 'active' && !target.approvedAt) {
-          target.approvedAt = new Date().toISOString();
+        if (target.status === 'active') {
+          target.approvedAt = target.approvedAt || new Date().toISOString();
         }
         if (target.status !== 'active') {
           revokeUserSessions(target.id);
@@ -1349,6 +1738,20 @@ export function createApp() {
         target.role = req.body.role;
         revokeUserSessions(target.id);
       }
+      if ('durationMinutes' in (req.body || {}) || req.body?.unlimited === true) {
+        target.accessExpiresAt =
+          req.body?.unlimited === true
+            ? null
+            : computeAccessExpiryIso(req.body?.durationMinutes);
+        if (target.accessExpiresAt && isMemberAccessExpired(target)) {
+          revokeUserSessions(target.id);
+        }
+      }
+      if (req.body?.clearPassword === true) {
+        target.passwordHash = undefined;
+      } else if (newPassword) {
+        target.passwordHash = hashPassword(newPassword);
+      }
       return target;
     });
 
@@ -1359,9 +1762,9 @@ export function createApp() {
     res.json({ user: toPublicAdminUser(updatedUser) });
   });
 
-  // Owner-Only: Move Team Member to Trash Box
+  // Owner-Only: Reject pending request cleanly OR move active/suspended Team Member to Trash Box
   app.delete('/api/admin/team/users/:id', requireAdmin, requireOwner, (req: AuthenticatedRequest, res) => {
-    const trashEntry = mutateDb((db) => {
+    const outcome = mutateDb((db) => {
       const users = db.adminUsers || [];
       const idx = users.findIndex((u) => u.id === req.params.id);
       if (idx === -1) return null;
@@ -1369,7 +1772,10 @@ export function createApp() {
       const [removed] = users.splice(idx, 1);
       revokeUserSessions(removed.id);
       db.adminUsers = users;
-      return pushToTrash(db, {
+      if (removed.status === 'pending') {
+        return { rejected: true as const };
+      }
+      const trashEntry = pushToTrash(db, {
         id: `trash-${crypto.randomBytes(4).toString('hex')}`,
         type: 'team-user',
         title: removed.name,
@@ -1378,13 +1784,18 @@ export function createApp() {
         deletedBy: req.adminSession?.userName || 'Store Owner',
         payload: removed,
       });
+      return { rejected: false as const, trashEntry };
     });
 
-    if (!trashEntry) {
+    if (!outcome) {
       res.status(404).json({ error: 'Admin user not found.' });
       return;
     }
-    res.json({ ok: true, trashItem: sanitizeTrashItemForClient(trashEntry) });
+    if (outcome.rejected) {
+      res.json({ ok: true, rejected: true });
+      return;
+    }
+    res.json({ ok: true, trashItem: sanitizeTrashItemForClient(outcome.trashEntry) });
   });
 
   // Owner-Only: Database Persistence Summary, Backup Export & Restore Import
@@ -1431,7 +1842,11 @@ export function createApp() {
       }
       if (Array.isArray(rawCollections.adminUsers)) {
         db.adminUsers = (rawCollections.adminUsers as StoredAdminUser[]).filter(
-          (u) => u && typeof u.id === 'string' && typeof u.email === 'string' && typeof u.passwordHash === 'string'
+          (u) =>
+            u &&
+            typeof u.id === 'string' &&
+            typeof u.email === 'string' &&
+            (u.passwordHash === undefined || typeof u.passwordHash === 'string')
         );
       }
       if (Array.isArray(rawCollections.trash)) {
@@ -1464,6 +1879,7 @@ export function createApp() {
 
     const db = imported.db;
     const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+    const ownerEmail = getOwnerEmail(db);
     res.json({
       ok: true,
       message: `ব্যাকআপ সফলভাবে রিস্টোর হয়েছে (${db.pages.length}টি পেজ, ${(db.adminUsers || []).length} জন অ্যাডমিন ইউজার, ${db.orders.length}টি অর্ডার)।`,
@@ -1473,9 +1889,12 @@ export function createApp() {
         orders: db.orders,
         highlightOffers: db.highlightOffers || [],
         plugins: sanitizePluginsForAdmin(db.plugins),
-        envPasscodeActive: Boolean(envPasscode),
+        envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
+        ownerEmail,
+        ownerPasswordSet: Boolean(db.adminPasswordHash || envPasscode),
         currentRole: 'owner',
         currentUserName: 'Store Owner',
+        currentUserEmail: ownerEmail,
         adminUsers: (db.adminUsers || []).map(toPublicAdminUser),
         trash: (db.trash || []).map(sanitizeTrashItemForClient),
         databaseSummary: getDatabaseSummary(db),
@@ -1487,18 +1906,26 @@ export function createApp() {
   app.get('/api/admin/dashboard', requireAdmin, (req: AuthenticatedRequest, res) => {
     const db = loadDb();
     const session = req.adminSession!;
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
     const visibleTrash = (db.trash || [])
       .filter((item) => canAccessTrashType(session.role, item.type))
       .map(sanitizeTrashItemForClient);
+    const activeMember = session.userId
+      ? (db.adminUsers || []).find((u) => u.id === session.userId)
+      : undefined;
     res.json({
       pages: db.pages,
       pageUndoCounts: getPageUndoCounts(db),
       orders: db.orders,
       highlightOffers: db.highlightOffers || [],
       plugins: sanitizePluginsForAdmin(db.plugins),
-      envPasscodeActive: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+      envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
+      ownerEmail: getOwnerEmail(db),
+      ownerPasswordSet: Boolean(db.adminPasswordHash || envPasscode),
       currentRole: session.role,
       currentUserName: session.userName,
+      currentUserEmail: session.email || (session.role === 'owner' ? getOwnerEmail(db) : undefined),
+      currentAccessExpiresAt: activeMember?.accessExpiresAt || null,
       adminUsers:
         session.role === 'owner'
           ? (db.adminUsers || []).map(toPublicAdminUser)
@@ -2086,20 +2513,43 @@ export function createApp() {
       order.adminNote = req.body.adminNote.slice(0, 500);
     }
 
-    const pluginsSnapshot = db.plugins;
+    const pluginsSnapshot = mergePluginsWithDefaults(db.plugins);
     const updatedPagesSnapshot = db.pages;
-    // Save BEFORE async Telegram notification so concurrent team/page mutations are never overwritten
+    // Save BEFORE async notifications so concurrent team/page mutations are never overwritten
     saveDb(db);
 
-    if (
-      pluginsSnapshot.telegram.enabled &&
-      pluginsSnapshot.telegram.notifyOnStatusChange &&
-      prevStatus !== order.status
-    ) {
+    const hasStatusTelegramBot =
+      (pluginsSnapshot.telegram.enabled && pluginsSnapshot.telegram.notifyOnStatusChange) ||
+      (pluginsSnapshot.telegram.extraBots || []).some(
+        (b) => b.enabled && b.notifyOnStatusChange
+      );
+    if (hasStatusTelegramBot && prevStatus !== order.status) {
       await dispatchTelegramNotification(
         pluginsSnapshot,
-        `📦 অর্ডার আপডেট (#${order.id})\nস্ট্যাটাস: *${order.status.toUpperCase()}*\nক্রেতা: ${order.customerName} (${order.customerPhone})`
+        `📦 অর্ডার আপডেট (#${order.id})\nস্ট্যাটাস: *${order.status.toUpperCase()}*\nক্রেতা: ${order.customerName} (${order.customerPhone})`,
+        { isStatusChange: true }
       );
+    }
+
+    if (
+      pluginsSnapshot.whatsappApi.enabled &&
+      pluginsSnapshot.whatsappApi.notifyOnStatusChange &&
+      prevStatus !== order.status
+    ) {
+      const statusText = `📦 অর্ডার আপডেট (#${order.id})\n${order.brandName}: আপনার অর্ডারের বর্তমান অবস্থা *${order.status.toUpperCase()}*।\nপণ্য: ${order.variantName} × ${order.quantity} (${order.grandTotal}৳)`;
+      if (pluginsSnapshot.whatsappApi.adminPhone.trim()) {
+        await dispatchWhatsappNotification(pluginsSnapshot, statusText, {
+          order,
+          event: 'order_status_admin',
+        });
+      }
+      if (pluginsSnapshot.whatsappApi.notifyCustomerOnOrder) {
+        await dispatchWhatsappNotification(pluginsSnapshot, statusText, {
+          recipients: [order.customerPhone],
+          order,
+          event: 'order_status_customer',
+        });
+      }
     }
 
     res.json({ order, pages: updatedPagesSnapshot });
@@ -2126,6 +2576,48 @@ export function createApp() {
     saveDb(db);
     if (!tgResult.ok) {
       res.status(400).json({ order, error: tgResult.error });
+      return;
+    }
+    res.json({ order });
+  });
+
+  // Admin: Send / Resend Order Notification via WhatsApp API
+  app.post('/api/admin/orders/:id/whatsapp', requireAdmin, async (req, res) => {
+    const db = loadDb();
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const plugins = mergePluginsWithDefaults(db.plugins);
+    const page = db.pages.find((p) => p.id === order.pageId);
+    const variant = page?.variants.find((v) => v.id === order.variantId);
+    const target = req.body?.target === 'customer' ? 'customer' : 'admin';
+
+    const msgText =
+      target === 'customer'
+        ? `অর্ডার কনফার্মেশন (#${order.id})\n${order.brandName}: প্রিয় ${order.customerName}, আপনার ${order.variantName} (×${order.quantity}) অর্ডারটি বর্তমানে "${order.status}" অবস্থায় রয়েছে। মোট: ${order.grandTotal}৳।`
+        : formatTelegramMessage(plugins.whatsappApi.customTemplate, order, {
+            sku: variant?.sku,
+            remainingStock: variant?.stock,
+          });
+
+    const waResult = await dispatchWhatsappNotification(plugins, msgText, {
+      recipients:
+        target === 'customer'
+          ? [order.customerPhone]
+          : plugins.whatsappApi.adminPhone.trim()
+            ? undefined
+            : [order.customerPhone],
+      order,
+      event: target === 'customer' ? 'manual_customer_whatsapp' : 'manual_admin_whatsapp',
+    });
+
+    order.whatsappStatus = waResult.ok ? 'sent' : 'failed';
+    order.whatsappError = waResult.ok ? undefined : waResult.error;
+    saveDb(db);
+    if (!waResult.ok) {
+      res.status(400).json({ order, error: waResult.error });
       return;
     }
     res.json({ order });
@@ -2292,6 +2784,7 @@ export function createApp() {
   // Admin: Update Plugin Settings (Owner only)
   app.put('/api/admin/plugins', requireAdmin, requireOwner, (req, res) => {
     const db = loadDb();
+    db.plugins = mergePluginsWithDefaults(db.plugins);
     const incoming = req.body as Partial<PluginSettings>;
 
     if (incoming.telegram) {
@@ -2300,6 +2793,30 @@ export function createApp() {
         nextToken !== undefined &&
         nextToken !== '' &&
         !nextToken.includes('••••');
+      const existingExtras = db.plugins.telegram.extraBots || [];
+      const incomingExtras = Array.isArray(incoming.telegram.extraBots)
+        ? incoming.telegram.extraBots
+        : existingExtras;
+      const sanitizedExtraBots = incomingExtras.map((bot, idx) => {
+        const botId = String(bot?.id || `tg-bot-${crypto.randomBytes(3).toString('hex')}-${idx + 2}`);
+        const prevBot = existingExtras.find((eb) => eb.id === botId);
+        const nextBotToken = typeof bot?.botToken === 'string' ? bot.botToken.trim() : '';
+        const shouldUpdateBotToken =
+          nextBotToken !== '' && !nextBotToken.includes('••••');
+        return {
+          id: botId,
+          label: String(bot?.label || `অতিরিক্ত বট ${idx + 2}`).trim() || `অতিরিক্ত বট ${idx + 2}`,
+          enabled: bot?.enabled !== false,
+          botToken: bot?.clearBotToken
+            ? ''
+            : shouldUpdateBotToken
+              ? nextBotToken
+              : prevBot?.botToken || '',
+          chatId: String(bot?.chatId ?? prevBot?.chatId ?? '').trim(),
+          notifyOnStatusChange: Boolean(bot?.notifyOnStatusChange),
+        };
+      });
+
       db.plugins.telegram = {
         ...db.plugins.telegram,
         enabled: Boolean(incoming.telegram.enabled),
@@ -2308,9 +2825,76 @@ export function createApp() {
           incoming.telegram.customTemplate ?? db.plugins.telegram.customTemplate
         ),
         notifyOnStatusChange: Boolean(incoming.telegram.notifyOnStatusChange),
-        botToken: shouldUpdateToken
-          ? nextToken
-          : db.plugins.telegram.botToken || '',
+        botToken: incoming.telegram.clearBotToken
+          ? ''
+          : shouldUpdateToken
+            ? nextToken
+            : db.plugins.telegram.botToken || '',
+        extraBots: sanitizedExtraBots,
+      };
+    }
+
+    if (incoming.whatsappApi) {
+      const provider =
+        incoming.whatsappApi.provider === 'cloud-api' ||
+        incoming.whatsappApi.provider === 'webhook'
+          ? incoming.whatsappApi.provider
+          : 'callmebot';
+      const webhookUrl = String(
+        incoming.whatsappApi.webhookUrl ?? db.plugins.whatsappApi.webhookUrl
+      ).trim();
+      if (provider === 'webhook' && webhookUrl && !isSafeExternalWebhookUrl(webhookUrl)) {
+        res.status(400).json({
+          error: 'Custom WhatsApp Webhook URL অবশ্যই বৈধ পাবলিক https:// বা http:// হতে হবে।',
+        });
+        return;
+      }
+      const nextAccessToken = incoming.whatsappApi.accessToken?.trim();
+      const shouldUpdateAccessToken =
+        nextAccessToken !== undefined &&
+        nextAccessToken !== '' &&
+        !nextAccessToken.includes('••••');
+      const nextApiKey = incoming.whatsappApi.apiKey?.trim();
+      const shouldUpdateApiKey =
+        nextApiKey !== undefined &&
+        nextApiKey !== '' &&
+        !nextApiKey.includes('••••');
+
+      db.plugins.whatsappApi = {
+        ...db.plugins.whatsappApi,
+        enabled: Boolean(incoming.whatsappApi.enabled),
+        provider,
+        adminPhone: String(
+          incoming.whatsappApi.adminPhone ?? db.plugins.whatsappApi.adminPhone
+        ).trim(),
+        phoneNumberId: String(
+          incoming.whatsappApi.phoneNumberId ?? db.plugins.whatsappApi.phoneNumberId
+        ).trim(),
+        accessToken: incoming.whatsappApi.clearAccessToken
+          ? ''
+          : shouldUpdateAccessToken
+            ? nextAccessToken
+            : db.plugins.whatsappApi.accessToken || '',
+        apiKey: incoming.whatsappApi.clearApiKey
+          ? ''
+          : shouldUpdateApiKey
+            ? nextApiKey
+            : db.plugins.whatsappApi.apiKey || '',
+        webhookUrl,
+        templateName: String(
+          incoming.whatsappApi.templateName ?? db.plugins.whatsappApi.templateName
+        ).trim(),
+        templateLanguage: String(
+          incoming.whatsappApi.templateLanguage ??
+            db.plugins.whatsappApi.templateLanguage
+        ).trim() || 'en',
+        notifyAdminOnOrder: Boolean(incoming.whatsappApi.notifyAdminOnOrder),
+        notifyCustomerOnOrder: Boolean(incoming.whatsappApi.notifyCustomerOnOrder),
+        notifyOnStatusChange: Boolean(incoming.whatsappApi.notifyOnStatusChange),
+        customTemplate: String(
+          incoming.whatsappApi.customTemplate ??
+            db.plugins.whatsappApi.customTemplate
+        ),
       };
     }
 
@@ -2353,38 +2937,213 @@ export function createApp() {
       };
     }
 
+    if (incoming.orderConsolidator) {
+      db.plugins.orderConsolidator = {
+        ...db.plugins.orderConsolidator,
+        enabled: Boolean(incoming.orderConsolidator.enabled),
+        mergeSamePhone: Boolean(incoming.orderConsolidator.mergeSamePhone),
+        includeAddonsInPacking: Boolean(
+          incoming.orderConsolidator.includeAddonsInPacking
+        ),
+        defaultStatusScope:
+          incoming.orderConsolidator.defaultStatusScope === 'all'
+            ? 'all'
+            : incoming.orderConsolidator.defaultStatusScope === 'active'
+              ? 'active'
+              : 'pending-confirmed',
+      };
+    }
+
+    if (incoming.promoBanner) {
+      db.plugins.promoBanner = {
+        ...db.plugins.promoBanner,
+        enabled: Boolean(incoming.promoBanner.enabled),
+        text: String(incoming.promoBanner.text ?? db.plugins.promoBanner.text).trim(),
+        bgColor: String(
+          incoming.promoBanner.bgColor ?? db.plugins.promoBanner.bgColor
+        ).trim() || '#111827',
+        textColor: String(
+          incoming.promoBanner.textColor ?? db.plugins.promoBanner.textColor
+        ).trim() || '#FFFFFF',
+        showFreeShippingProgress: Boolean(
+          incoming.promoBanner.showFreeShippingProgress
+        ),
+      };
+    }
+
+    if (incoming.couponCode) {
+      db.plugins.couponCode = {
+        ...db.plugins.couponCode,
+        enabled: Boolean(incoming.couponCode.enabled),
+        code: String(incoming.couponCode.code ?? db.plugins.couponCode.code)
+          .trim()
+          .toUpperCase(),
+        discountType:
+          incoming.couponCode.discountType === 'percent' ? 'percent' : 'fixed',
+        discountValue: Math.max(
+          0,
+          Number(incoming.couponCode.discountValue) || 0
+        ),
+        minOrderAmount: Math.max(
+          0,
+          Number(incoming.couponCode.minOrderAmount) || 0
+        ),
+        helperText: String(
+          incoming.couponCode.helperText ?? db.plugins.couponCode.helperText
+        ).trim(),
+      };
+    }
+
+    if (incoming.urgencyAlerts) {
+      db.plugins.urgencyAlerts = {
+        ...db.plugins.urgencyAlerts,
+        enabled: Boolean(incoming.urgencyAlerts.enabled),
+        lowStockThreshold: Math.max(
+          1,
+          Math.min(100, Number(incoming.urgencyAlerts.lowStockThreshold) || 12)
+        ),
+        lowStockLabel: String(
+          incoming.urgencyAlerts.lowStockLabel ??
+            db.plugins.urgencyAlerts.lowStockLabel
+        ).trim(),
+        liveOrderToastEnabled: Boolean(
+          incoming.urgencyAlerts.liveOrderToastEnabled
+        ),
+      };
+    }
+
+    if (incoming.googleSheetsExport) {
+      db.plugins.googleSheetsExport = {
+        ...db.plugins.googleSheetsExport,
+        enabled: Boolean(incoming.googleSheetsExport.enabled),
+        defaultSpreadsheetId: String(
+          incoming.googleSheetsExport.defaultSpreadsheetId ??
+            db.plugins.googleSheetsExport.defaultSpreadsheetId
+        ).trim(),
+        defaultSpreadsheetTitle: String(
+          incoming.googleSheetsExport.defaultSpreadsheetTitle ??
+            db.plugins.googleSheetsExport.defaultSpreadsheetTitle
+        ).trim() || 'Orders Report',
+        includeSummaryTab: Boolean(
+          incoming.googleSheetsExport.includeSummaryTab
+        ),
+        includeCourierTab: Boolean(
+          incoming.googleSheetsExport.includeCourierTab
+        ),
+        lastExportedAt:
+          incoming.googleSheetsExport.lastExportedAt ??
+          db.plugins.googleSheetsExport.lastExportedAt,
+        lastSpreadsheetUrl:
+          incoming.googleSheetsExport.lastSpreadsheetUrl ??
+          db.plugins.googleSheetsExport.lastSpreadsheetUrl,
+      };
+    }
+
     saveDb(db);
     res.json({ plugins: sanitizePluginsForAdmin(db.plugins) });
   });
 
-  // Admin: Send Real Telegram Test Notification (Owner only)
+  // Admin: Send Real Telegram Test Notification (supports Primary or Extra Bot)
   app.post('/api/admin/plugins/telegram/test', requireAdmin, requireOwner, async (req, res) => {
     const db = loadDb();
+    const merged = mergePluginsWithDefaults(db.plugins);
+    const botId = String(req.body?.botId || '').trim();
     const overrideToken = String(req.body?.botToken || '').trim();
     const overrideChatId = String(req.body?.chatId || '').trim();
 
-    const tempPlugins: PluginSettings = {
-      ...db.plugins,
-      telegram: {
-        ...db.plugins.telegram,
-        botToken:
-          overrideToken && !overrideToken.includes('••••')
-            ? overrideToken
-            : db.plugins.telegram.botToken,
-        chatId: overrideChatId || db.plugins.telegram.chatId,
-      },
-    };
+    let resolvedToken = '';
+    let resolvedChatId = '';
+    let botLabel = 'প্রাইমারি বট';
 
-    const result = await dispatchTelegramNotification(
-      tempPlugins,
-      `✅ *Telegram Bot Connected!*\nআপনার স্টোর থেকে এখন থেকে প্রতিটি নতুন অর্ডারের রিসিট সরাসরি এখানে চলে আসবে।\nসময়: ${new Date().toLocaleString('en-GB')}`
+    if (botId && botId !== 'primary') {
+      const targetBot = (merged.telegram.extraBots || []).find((b) => b.id === botId);
+      botLabel = targetBot?.label || 'অতিরিক্ত বট';
+      resolvedToken =
+        overrideToken && !overrideToken.includes('••••')
+          ? overrideToken
+          : targetBot?.botToken || '';
+      resolvedChatId = overrideChatId || targetBot?.chatId || '';
+    } else {
+      resolvedToken =
+        overrideToken && !overrideToken.includes('••••')
+          ? overrideToken
+          : process.env.TELEGRAM_BOT_TOKEN?.trim() || merged.telegram.botToken || '';
+      resolvedChatId =
+        overrideChatId ||
+        merged.telegram.chatId ||
+        process.env.TELEGRAM_CHAT_ID?.trim() ||
+        '';
+    }
+
+    const result = await sendTestTelegramBot(
+      resolvedToken,
+      resolvedChatId,
+      `✅ *Telegram Bot Connected! (${botLabel})*\nআপনার স্টোর থেকে এখন থেকে প্রতিটি নতুন অর্ডারের রিসিট সরাসরি এখানে চলে আসবে।\nসময়: ${new Date().toLocaleString('en-GB')}`
     );
 
     if (!result.ok) {
       res.status(400).json({ error: result.error });
       return;
     }
-    res.json({ ok: true, message: 'Test notification sent to Telegram!' });
+    res.json({ ok: true, message: `${botLabel}-এ টেস্ট মেসেজ পাঠানো হয়েছে!` });
+  });
+
+  // Admin: Send Real WhatsApp API Test Notification (Owner only)
+  app.post('/api/admin/plugins/whatsapp/test', requireAdmin, requireOwner, async (req, res) => {
+    const db = loadDb();
+    const merged = mergePluginsWithDefaults(db.plugins);
+    const body = (req.body || {}) as Record<string, unknown>;
+
+    const provider =
+      body.provider === 'cloud-api' || body.provider === 'webhook'
+        ? body.provider
+        : body.provider === 'callmebot'
+          ? 'callmebot'
+          : merged.whatsappApi.provider;
+
+    const overrideToken = String(body.accessToken || '').trim();
+    const overrideApiKey = String(body.apiKey || '').trim();
+    const overrideWebhook = String(body.webhookUrl ?? merged.whatsappApi.webhookUrl).trim();
+
+    if (provider === 'webhook' && (!overrideWebhook || !isSafeExternalWebhookUrl(overrideWebhook))) {
+      res.status(400).json({
+        error: 'সঠিক ও নিরাপদ Custom WhatsApp Webhook URL দিন (https://...)।',
+      });
+      return;
+    }
+
+    const tempPlugins: PluginSettings = {
+      ...merged,
+      whatsappApi: {
+        ...merged.whatsappApi,
+        provider,
+        adminPhone: String(body.adminPhone ?? merged.whatsappApi.adminPhone).trim(),
+        phoneNumberId: String(body.phoneNumberId ?? merged.whatsappApi.phoneNumberId).trim(),
+        accessToken:
+          overrideToken && !overrideToken.includes('••••')
+            ? overrideToken
+            : merged.whatsappApi.accessToken,
+        apiKey:
+          overrideApiKey && !overrideApiKey.includes('••••')
+            ? overrideApiKey
+            : merged.whatsappApi.apiKey,
+        webhookUrl: overrideWebhook,
+        templateName: String(body.templateName ?? merged.whatsappApi.templateName).trim(),
+        templateLanguage: String(body.templateLanguage ?? merged.whatsappApi.templateLanguage).trim() || 'en',
+      },
+    };
+
+    const result = await dispatchWhatsappNotification(
+      tempPlugins,
+      `✅ WhatsApp Order API Connected!\nএখন থেকে আপনার ওয়েবসাইটে নতুন অর্ডার আসলে সরাসরি হোয়াটসঅ্যাপে নোটিফিকেশন চলে আসবে।\nসময়: ${new Date().toLocaleString('en-GB')}`,
+      { event: 'whatsapp_test' }
+    );
+
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, message: 'হোয়াটসঅ্যাপে টেস্ট মেসেজ পাঠানো হয়েছে!' });
   });
 
   // Admin: Secure Image Upload

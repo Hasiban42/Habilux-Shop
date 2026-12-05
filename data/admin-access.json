@@ -1,5 +1,7 @@
 {
-  "adminPasswordHash": null,
+  "ownerEmail": "hsaiban523@gmail.com",
+  "sessionSecret": "939cb6d7768db1c2f4159a3c86b33f67adbb03f81cce18675a5dec2faeebf7a8",
+  "adminPasswordHash": "6b4a83ef77f8c20731fbfae9c73dccd0:168cd37c7a2c4e563530de81f39145a01f07ebfa8d373eed0cde22310ba8642f735e9e438e1054b1d30c65e36fd7c2c15b53f26e3e77fa027eda9e98b8ef730c",
   "adminUsers": [],
-  "updatedAt": "2026-12-05T06:30:17.257Z"
+  "updatedAt": "2026-12-05T12:36:20.326Z"
 }

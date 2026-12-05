@@ -1,16 +1,21 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Ban,
   CalendarClock,
+  CheckCircle2,
   Download,
+  ExternalLink,
   Eye,
+  FileSpreadsheet,
   Filter,
+  Layers,
   Loader2,
-  MessageCircle,
   Printer,
   RotateCcw,
   Search,
   Send,
+  Table2,
   Trash2,
   X,
 } from 'lucide-react';
@@ -30,10 +35,24 @@ import {
   getOrderFinancials,
   isDefaultAdminFilter,
 } from '../../utils/adminFilters';
+import { exportOrdersToGoogleSheets } from '../../utils/googleSheetsExport';
+import {
+  getCachedGoogleAccessToken,
+  getGoogleAccessToken,
+  googleSignIn,
+  initGoogleAuth,
+  type GoogleAccountSummary,
+} from '../../utils/googleWorkspaceAuth';
+import {
+  consolidateOrders,
+  downloadOrdersCsv,
+  downloadOrdersExcelWorkbook,
+} from '../../utils/orderExports';
 import { downloadOrderVoucherPdf } from '../../utils/voucherPdf';
 import { TransitionOverlay, useTransitionFeedback } from '../TransitionLoader';
 import { ConfirmActionModal } from './ConfirmActionModal';
 import { FilterPopupModal } from './FilterPopupModal';
+import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface OrdersTabProps {
   orders: Order[];
@@ -48,6 +67,7 @@ interface OrdersTabProps {
     trashItem?: TrashItem,
     updatedPages?: LandingPage[]
   ) => void;
+  onPluginsUpdated?: (next: PluginSettings) => void;
 }
 
 const STATUS_OPTIONS: { value: OrderStatus; label: string; color: string }[] = [
@@ -69,6 +89,7 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
   onFilterChange,
   onOrderUpdated,
   onOrderDeleted,
+  onPluginsUpdated,
 }) => {
   const [search, setSearch] = useState('');
   const [filterPopupOpen, setFilterPopupOpen] = useState(false);
@@ -86,6 +107,49 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
   const [deletingOrder, setDeletingOrder] = useState(false);
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
   const [downloadingVoucherId, setDownloadingVoucherId] = useState<string | null>(null);
+
+  // Order Consolidator Modal State
+  const [consolidatorOpen, setConsolidatorOpen] = useState(false);
+  const [consolidatorTab, setConsolidatorTab] = useState<'customers' | 'picking'>('customers');
+  const [consolidatorScope, setConsolidatorScope] = useState<
+    'pending-confirmed' | 'active' | 'all'
+  >(plugins.orderConsolidator?.defaultStatusScope || 'pending-confirmed');
+
+  // Google Sheets Export Modal State
+  const [sheetsModalOpen, setSheetsModalOpen] = useState(false);
+  const [sheetsStep, setSheetsStep] = useState<'config' | 'confirm' | 'done'>('config');
+  const [googleUser, setGoogleUser] = useState<GoogleAccountSummary | null>(null);
+  const [hasGoogleToken, setHasGoogleToken] = useState(() =>
+    Boolean(getCachedGoogleAccessToken())
+  );
+  const [sheetsTargetMode, setSheetsTargetMode] = useState<'new' | 'existing'>(() =>
+    plugins.googleSheetsExport?.defaultSpreadsheetId ? 'existing' : 'new'
+  );
+  const [targetSpreadsheetId, setTargetSpreadsheetId] = useState(
+    plugins.googleSheetsExport?.defaultSpreadsheetId || ''
+  );
+  const [sheetsIncludeSummary, setSheetsIncludeSummary] = useState(
+    plugins.googleSheetsExport?.includeSummaryTab ?? true
+  );
+  const [sheetsIncludeCourier, setSheetsIncludeCourier] = useState(
+    plugins.googleSheetsExport?.includeCourierTab ?? true
+  );
+  const [sheetsBusy, setSheetsBusy] = useState(false);
+  const [sheetsError, setSheetsError] = useState('');
+  const [sheetsSuccessResult, setSheetsSuccessResult] = useState<{
+    spreadsheetUrl: string;
+    rowsExported: number;
+    createdNew: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    const unsub = initGoogleAuth((user, tokPresent) => {
+      setGoogleUser(user);
+      setHasGoogleToken(tokPresent);
+    });
+    return unsub;
+  }, []);
+
   const {
     transitionActive,
     transitionAccent,
@@ -111,6 +175,17 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
           o.addonItems.some((a) => a.title.toLowerCase().includes(q)))
     );
   }, [baseFiltered, search]);
+
+  const consolidated = useMemo(
+    () =>
+      consolidateOrders(filtered, {
+        scope: consolidatorScope,
+        mergeSamePhone: plugins.orderConsolidator?.mergeSamePhone ?? true,
+        includeAddonItems:
+          plugins.orderConsolidator?.includeAddonsInPacking ?? true,
+      }),
+    [filtered, consolidatorScope, plugins.orderConsolidator]
+  );
 
   const orderListSummary = useMemo(() => {
     let activeCount = 0;
@@ -266,101 +341,123 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
       if (!res.ok) {
         setTgNotice({
           type: 'error',
-          text: data.error || `Failed to send #${orderId} to Telegram.`,
+          text: data.error || `#${orderId} টেলিগ্রামে পাঠানো যায়নি।`,
         });
       } else {
         setTgNotice({
           type: 'success',
-          text: `Order #${orderId} packing summary sent to Telegram!`,
+          text: `অর্ডার #${orderId} টেলিগ্রামে পাঠানো হয়েছে!`,
         });
       }
     } catch {
       setTgNotice({
         type: 'error',
-        text: `Network error sending #${orderId} to Telegram.`,
+        text: `#${orderId} টেলিগ্রামে পাঠানোর সময় নেটওয়ার্ক সমস্যা হয়েছে।`,
       });
     } finally {
       setResendingOrderId(null);
     }
   };
 
-  const handleExportCsv = () => {
-    const headers = [
-      'Order ID',
-      'Date',
-      'Brand',
-      'Customer',
-      'Phone',
-      'Address',
-      'Product',
-      'Qty',
-      'Shipping',
-      'Total',
-      'Payment',
-      'Status',
-    ];
-    const rows = filtered.map((o) => {
-      const addonLabels =
-        Array.isArray(o.addonItems) && o.addonItems.length > 0
-          ? ` + ${o.addonItems.map((a) => `${a.title} (x${a.quantity})`).join(' + ')}`
-          : '';
-      const totalQty =
-        o.quantity +
-        (Array.isArray(o.addonItems)
-          ? o.addonItems.reduce((sum, a) => sum + Math.max(1, a.quantity || 1), 0)
-          : 0);
-      return [
-        o.id,
-        new Date(o.createdAt).toLocaleString('en-GB'),
-        o.brandName,
-        o.customerName,
-        o.customerPhone,
-        o.streetAddress,
-        `${o.variantName}${addonLabels}`,
-        totalQty,
-        o.shippingFee,
-        o.grandTotal,
-        o.paymentMethod.toUpperCase(),
-        o.status,
-      ];
-    });
-    const csv = [headers, ...rows]
-      .map((r) =>
-        r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(',')
-      )
-      .join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `orders-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const openGoogleSheetsModal = () => {
+    setSheetsError('');
+    setSheetsSuccessResult(null);
+    setSheetsStep('config');
+    setSheetsTargetMode(
+      plugins.googleSheetsExport?.defaultSpreadsheetId ? 'existing' : 'new'
+    );
+    setTargetSpreadsheetId(plugins.googleSheetsExport?.defaultSpreadsheetId || '');
+    setSheetsIncludeSummary(plugins.googleSheetsExport?.includeSummaryTab ?? true);
+    setSheetsIncludeCourier(plugins.googleSheetsExport?.includeCourierTab ?? true);
+    setHasGoogleToken(Boolean(getCachedGoogleAccessToken()));
+    setSheetsModalOpen(true);
   };
 
-  const buildWhatsappConfirmHref = (order: Order) => {
-    const cleanPhone = order.customerPhone.replace(/[^\d]/g, '');
-    const bdIntl = cleanPhone.startsWith('0')
-      ? `88${cleanPhone}`
-      : cleanPhone;
-    const addonNames =
-      Array.isArray(order.addonItems) && order.addonItems.length > 0
-        ? ` + ${order.addonItems.map((a) => `${a.title} × ${a.quantity}`).join(' + ')}`
-        : '';
-    const msg = plugins.whatsappConfirm.confirmTemplate
-      .replaceAll('{customerName}', order.customerName)
-      .replaceAll('{brandName}', order.brandName)
-      .replaceAll('{orderId}', order.id)
-      .replaceAll('{product}', `${order.variantName}${addonNames}`)
-      .replaceAll('{unitPrice}', String(order.unitOfferPrice))
-      .replaceAll('{quantity}', String(order.quantity))
-      .replaceAll('{total}', String(order.grandTotal));
-    return `https://wa.me/${bdIntl}?text=${encodeURIComponent(msg)}`;
+  const handleGoogleSignInFromModal = async () => {
+    setSheetsBusy(true);
+    setSheetsError('');
+    try {
+      const { user } = await googleSignIn();
+      setGoogleUser(user);
+      setHasGoogleToken(true);
+    } catch (err) {
+      setSheetsError(
+        err instanceof Error ? err.message : 'Google অ্যাকাউন্ট সাইন-ইন হয়নি।'
+      );
+    } finally {
+      setSheetsBusy(false);
+    }
+  };
+
+  const handleConfirmSheetsExport = async () => {
+    setSheetsBusy(true);
+    setSheetsError('');
+    try {
+      const token = await getGoogleAccessToken();
+      setHasGoogleToken(true);
+      const result = await exportOrdersToGoogleSheets({
+        accessToken: token,
+        orders: filtered,
+        spreadsheetId:
+          sheetsTargetMode === 'existing' ? targetSpreadsheetId.trim() : undefined,
+        titlePrefix:
+          plugins.googleSheetsExport?.defaultSpreadsheetTitle || 'Orders Report',
+        includeSummaryTab: sheetsIncludeSummary,
+        includeCourierTab: sheetsIncludeCourier,
+      });
+
+      setSheetsSuccessResult({
+        spreadsheetUrl: result.spreadsheetUrl,
+        rowsExported: result.rowsExported,
+        createdNew: result.createdNew,
+      });
+      setSheetsStep('done');
+
+      // Best-effort save of last exported sheet metadata for convenience (owner only)
+      if (onPluginsUpdated) {
+        try {
+          const saveRes = await fetch('/api/admin/plugins', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({
+              googleSheetsExport: {
+                ...plugins.googleSheetsExport,
+                defaultSpreadsheetId: result.spreadsheetId,
+                lastSpreadsheetUrl: result.spreadsheetUrl,
+                includeSummaryTab: sheetsIncludeSummary,
+                includeCourierTab: sheetsIncludeCourier,
+                lastExportedAt: new Date().toISOString(),
+              },
+            }),
+          });
+          if (saveRes.ok) {
+            const savedData = await saveRes.json();
+            if (savedData.plugins) {
+              onPluginsUpdated(savedData.plugins);
+            }
+          }
+        } catch {
+          // Non-fatal metadata update failure
+        }
+      }
+    } catch (err) {
+      setSheetsError(
+        err instanceof Error
+          ? err.message
+          : 'Google Sheets এক্সপোর্ট সম্পন্ন করা যায়নি।'
+      );
+      setSheetsStep('config');
+    } finally {
+      setSheetsBusy(false);
+    }
   };
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-baseline gap-2.5">
           <h2 className="text-xl font-bold text-neutral-900">
             অর্ডার তালিকা
@@ -370,14 +467,47 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={handleExportCsv}
-          className="px-4 py-2 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-xs font-semibold text-neutral-800 inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Download className="w-4 h-4" />
-          <span>CSV এক্সপোর্ট</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {plugins.orderConsolidator?.enabled && (
+            <button
+              type="button"
+              onClick={() => setConsolidatorOpen(true)}
+              className="px-3.5 py-2 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>অর্ডার একত্র করুন</span>
+            </button>
+          )}
+
+          {plugins.googleSheetsExport?.enabled && (
+            <button
+              type="button"
+              onClick={openGoogleSheetsModal}
+              className="px-3.5 py-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>Google Sheets</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => downloadOrdersExcelWorkbook(filtered, pages)}
+            className="px-3.5 py-2 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-xs font-semibold text-neutral-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Table2 className="w-3.5 h-3.5 text-emerald-700" />
+            <span>Excel (.xls)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => downloadOrdersCsv(filtered)}
+            className="px-3.5 py-2 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-xs font-semibold text-neutral-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>CSV</span>
+          </button>
+        </div>
       </div>
 
       {/* Live Reconciled Summary Matching Overview */}
@@ -583,7 +713,7 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                   <th className="py-3 px-4">পণ্য ও পরিমাণ</th>
                   <th className="py-3 px-4 text-right">মোট</th>
                   <th className="py-3 px-4">স্ট্যাটাস</th>
-                  <th className="py-3 px-4">টেলিগ্রাম</th>
+                  <th className="py-3 px-4">মেসেজ (TG / WA)</th>
                   <th className="py-3 px-4 text-right">অ্যাকশন</th>
                 </tr>
               </thead>
@@ -633,6 +763,11 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                         <div className="text-xs text-neutral-500 tabular-nums">
                           Qty: {order.quantity} ·{' '}
                           {order.paymentMethod === 'bkash' ? 'bKash' : 'COD'}
+                          {order.couponCode && (
+                            <span className="text-fuchsia-700 font-semibold">
+                              {' '}· কুপন: {order.couponCode}
+                            </span>
+                          )}
                         </div>
                         {Array.isArray(order.addonItems) &&
                           order.addonItems.length > 0 && (
@@ -676,8 +811,10 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                         </select>
                       </td>
 
-                      <td className="py-3 px-4 align-top text-xs">
+                      <td className="py-3 px-4 align-top text-xs space-y-1">
+                        {/* Telegram Status + Resend */}
                         <div className="flex items-center gap-1.5">
+                          <span className="text-[10px] font-semibold text-neutral-400 w-5">TG:</span>
                           {order.telegramStatus === 'sent' ? (
                             <span className="text-emerald-700 font-medium">পাঠানো</span>
                           ) : order.telegramStatus === 'failed' ? (
@@ -694,36 +831,20 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                             type="button"
                             disabled={resendingOrderId === order.id}
                             onClick={() => handleResendTelegram(order.id)}
-                            title="Send / Resend full order receipt to Telegram"
+                            title="টেলিগ্রামে রিসিট পাঠান"
                             className="p-1 rounded-md text-sky-700 hover:bg-sky-50 disabled:opacity-40 cursor-pointer"
                           >
                             {resendingOrderId === order.id ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <Loader2 className="w-3 h-3 animate-spin" />
                             ) : (
-                              <Send className="w-3.5 h-3.5" />
+                              <Send className="w-3 h-3" />
                             )}
                           </button>
                         </div>
-                        {order.telegramStatus === 'failed' && order.telegramError && (
-                          <div className="text-[10px] text-red-500 max-w-[140px] truncate mt-0.5">
-                            {order.telegramError}
-                          </div>
-                        )}
                       </td>
 
                       <td className="py-3 px-4 align-top text-right">
                         <div className="inline-flex items-center gap-1">
-                          {plugins.whatsappConfirm.enabled && (
-                            <a
-                              href={buildWhatsappConfirmHref(order)}
-                              target="_blank"
-                              rel="noreferrer"
-                              title="Send WhatsApp confirmation"
-                              className="p-2 rounded-lg text-emerald-700 hover:bg-emerald-50"
-                            >
-                              <MessageCircle className="w-4 h-4" />
-                            </a>
-                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -739,7 +860,7 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                             <button
                               type="button"
                               onClick={() => setConfirmCancelOrder(order)}
-                              title="অর্ডার ক্যানসেল / ডিক্লাইন করুন (হিসাব থেকে বাদ যাবে)"
+                              title="অর্ডার ক্যানসেল / ডিক্লাইন করুন"
                               className="px-2 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                             >
                               <Ban className="w-3 h-3" />
@@ -764,6 +885,432 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* Order Consolidator & Picking Summary Modal */}
+      {consolidatorOpen && (
+        <div
+          onClick={() => setConsolidatorOpen(false)}
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl max-w-4xl w-full max-h-[88vh] flex flex-col shadow-2xl border border-neutral-200 overflow-hidden"
+          >
+            <div className="px-6 py-4 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-bold text-neutral-900">
+                  অর্ডার একত্রকরণ ও প্যাকিং সারাংশ
+                </h3>
+                <p className="text-xs text-neutral-500 tabular-nums">
+                  {consolidated.sourceOrderCount}টি অর্ডার ·{' '}
+                  {consolidated.uniqueCustomerCount} জন ক্রেতা ·{' '}
+                  {consolidated.repeatCustomerCount} জন রিপিট অর্ডার · মোট{' '}
+                  {consolidated.totalUnits} পিস
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <select
+                  value={consolidatorScope}
+                  onChange={(e) =>
+                    setConsolidatorScope(
+                      e.target.value === 'all'
+                        ? 'all'
+                        : e.target.value === 'active'
+                          ? 'active'
+                          : 'pending-confirmed'
+                    )
+                  }
+                  className="rounded-lg border border-neutral-300 px-2.5 py-1.5 text-xs font-semibold bg-white"
+                >
+                  <option value="pending-confirmed">পেন্ডিং ও কনফার্মড অর্ডার</option>
+                  <option value="active">চলমান অর্ডার (Pending → Shipped)</option>
+                  <option value="all">ডেলিভার্ডসহ সব বৈধ অর্ডার</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-3 py-1.5 rounded-lg border border-neutral-300 hover:bg-neutral-50 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>প্রিন্ট</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConsolidatorOpen(false)}
+                  className="p-1.5 rounded-lg hover:bg-neutral-100 text-neutral-600 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="px-6 pt-3 border-b border-neutral-200 flex gap-4 text-xs font-bold">
+              <button
+                type="button"
+                onClick={() => setConsolidatorTab('customers')}
+                className={`pb-2.5 border-b-2 cursor-pointer ${
+                  consolidatorTab === 'customers'
+                    ? 'border-neutral-900 text-neutral-900'
+                    : 'border-transparent text-neutral-500'
+                }`}
+              >
+                ক্রেতা অনুযায়ী ({consolidated.mergedCustomers.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setConsolidatorTab('picking')}
+                className={`pb-2.5 border-b-2 cursor-pointer ${
+                  consolidatorTab === 'picking'
+                    ? 'border-neutral-900 text-neutral-900'
+                    : 'border-transparent text-neutral-500'
+                }`}
+              >
+                পণ্য প্যাকিং তালিকা ({consolidated.pickingItems.length})
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-auto p-6">
+              {consolidatorTab === 'customers' ? (
+                consolidated.mergedCustomers.length === 0 ? (
+                  <p className="text-center text-sm text-neutral-500 py-8">
+                    একত্র করার মতো কোনো অর্ডার নেই।
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-neutral-50 border-b border-neutral-200 font-semibold text-neutral-600">
+                          <th className="py-2.5 px-3">ক্রেতা ও ফোন</th>
+                          <th className="py-2.5 px-3">অর্ডারসমূহ</th>
+                          <th className="py-2.5 px-3">প্যাকিং আইটেম</th>
+                          <th className="py-2.5 px-3 text-center">পিস</th>
+                          <th className="py-2.5 px-3 text-right">মোট কালেকশন</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-200">
+                        {consolidated.mergedCustomers.map((c) => (
+                          <tr key={c.key}>
+                            <td className="py-2.5 px-3 align-top">
+                              <div className="font-bold text-neutral-900">
+                                {c.customerName}
+                              </div>
+                              <div className="font-mono-tabular text-neutral-700">
+                                {c.customerPhone}
+                              </div>
+                              <div className="text-neutral-500 max-w-[200px] truncate">
+                                {c.streetAddress}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 align-top font-mono-tabular">
+                              <div className="font-semibold text-neutral-800">
+                                {c.orderIds.join(', ')}
+                              </div>
+                              {c.orderCount > 1 && (
+                                <div className="text-[11px] font-bold text-indigo-700">
+                                  {c.orderCount}টি অর্ডার একত্রিত
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 align-top">
+                              <ul className="space-y-0.5 text-neutral-800">
+                                {c.itemsSummary.map((line, idx) => (
+                                  <li key={idx}>• {line}</li>
+                                ))}
+                              </ul>
+                            </td>
+                            <td className="py-2.5 px-3 align-top text-center font-bold tabular-nums">
+                              {c.totalUnits}
+                            </td>
+                            <td className="py-2.5 px-3 align-top text-right font-bold tabular-nums text-neutral-900">
+                              {formatTaka(c.combinedGrandTotal)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )
+              ) : consolidated.pickingItems.length === 0 ? (
+                <p className="text-center text-sm text-neutral-500 py-8">
+                  প্যাকিং তালিকা খালি।
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-neutral-50 border-b border-neutral-200 font-semibold text-neutral-600">
+                        <th className="py-2.5 px-3">পণ্যের নাম / ভ্যারিয়েন্ট</th>
+                        <th className="py-2.5 px-3">স্টোর</th>
+                        <th className="py-2.5 px-3 text-center">অর্ডার</th>
+                        <th className="py-2.5 px-3 text-center">মোট পিস</th>
+                        <th className="py-2.5 px-3 text-right">মোট বিক্রয় মূল্য</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-200">
+                      {consolidated.pickingItems.map((item) => (
+                        <tr key={item.key}>
+                          <td className="py-2.5 px-3 font-semibold text-neutral-900">
+                            {item.productLabel}
+                          </td>
+                          <td className="py-2.5 px-3 text-neutral-600">
+                            {item.brandName}
+                          </td>
+                          <td className="py-2.5 px-3 text-center tabular-nums">
+                            {item.orderCount}টি
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-extrabold text-indigo-800 tabular-nums">
+                            {item.totalUnits} পিস
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-bold tabular-nums">
+                            {formatTaka(item.estimatedRevenue)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Google Sheets Formatted Export Modal (With Explicit Confirmation Step) */}
+      {sheetsModalOpen && (
+        <div
+          onClick={() => !sheetsBusy && setSheetsModalOpen(false)}
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl border border-neutral-200"
+          >
+            <div className="flex items-center justify-between border-b border-neutral-200 pb-3">
+              <div className="flex items-center gap-2.5">
+                <FileSpreadsheet className="w-5 h-5 text-emerald-700" />
+                <h3 className="text-base font-bold text-neutral-900">
+                  Google Sheets এ ফরম্যাটসহ এক্সপোর্ট
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={sheetsBusy}
+                onClick={() => setSheetsModalOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-neutral-100 text-neutral-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {sheetsError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-medium text-red-700">
+                {sheetsError}
+              </div>
+            )}
+
+            {sheetsStep === 'config' && (
+              <div className="space-y-4">
+                {/* Google Sign-In Status */}
+                <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs">
+                    {googleUser ? (
+                      <div>
+                        <div className="font-bold text-neutral-900">
+                          {googleUser.displayName}
+                        </div>
+                        <div className="text-neutral-500">
+                          {googleUser.email}
+                          {hasGoogleToken
+                            ? ' · অ্যাক্সেস সচল'
+                            : ' · পুনরায় অনুমোদন প্রয়োজন'}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-neutral-600 font-medium">
+                        এক্সপোর্ট করতে আপনার Google অ্যাকাউন্ট সাইন-ইন করুন।
+                      </div>
+                    )}
+                  </div>
+                  {(!googleUser || !hasGoogleToken) && (
+                    <GoogleSignInButton
+                      onClick={handleGoogleSignInFromModal}
+                      loading={sheetsBusy}
+                    />
+                  )}
+                </div>
+
+                <div className="space-y-2 text-xs">
+                  <label className="block font-bold text-neutral-800">
+                    এক্সপোর্ট পদ্ধতি
+                  </label>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setSheetsTargetMode('new')}
+                      className={`px-3 py-2.5 rounded-xl border text-left font-semibold cursor-pointer ${
+                        sheetsTargetMode === 'new'
+                          ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                          : 'border-neutral-200 text-neutral-700'
+                      }`}
+                    >
+                      নতুন গুগল শিট তৈরি
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSheetsTargetMode('existing')}
+                      className={`px-3 py-2.5 rounded-xl border text-left font-semibold cursor-pointer ${
+                        sheetsTargetMode === 'existing'
+                          ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                          : 'border-neutral-200 text-neutral-700'
+                      }`}
+                    >
+                      বিদ্যমান শিটে আপডেট
+                    </button>
+                  </div>
+
+                  {sheetsTargetMode === 'existing' && (
+                    <div className="pt-1 space-y-1">
+                      <label className="block font-semibold text-neutral-700">
+                        Spreadsheet ID
+                      </label>
+                      <input
+                        type="text"
+                        value={targetSpreadsheetId}
+                        onChange={(e) => setTargetSpreadsheetId(e.target.value)}
+                        placeholder="গুগল শিট URL থেকে /d/.../ অংশের আইডি"
+                        className="w-full rounded-lg border border-neutral-300 px-3 py-2 text-xs font-mono-tabular"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-2 text-xs">
+                  <label className="block font-bold text-neutral-800">
+                    অতিরিক্ত ফরম্যাট করা ট্যাব
+                  </label>
+                  <div className="flex flex-wrap gap-4 text-neutral-700 font-medium">
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={sheetsIncludeSummary}
+                        onChange={(e) => setSheetsIncludeSummary(e.target.checked)}
+                        className="w-4 h-4 accent-emerald-700"
+                      />
+                      <span>Order Summary (স্ট্যাটাস ও প্যাকিং)</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={sheetsIncludeCourier}
+                        onChange={(e) => setSheetsIncludeCourier(e.target.checked)}
+                        className="w-4 h-4 accent-emerald-700"
+                      />
+                      <span>Courier Packing (একত্রিত ক্রেতা)</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-neutral-200">
+                  <button
+                    type="button"
+                    onClick={() => setSheetsModalOpen(false)}
+                    className="px-4 py-2 rounded-lg border border-neutral-300 text-xs font-semibold cursor-pointer"
+                  >
+                    বাতিল
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      sheetsBusy ||
+                      filtered.length === 0 ||
+                      (sheetsTargetMode === 'existing' && !targetSpreadsheetId.trim())
+                    }
+                    onClick={() => setSheetsStep('confirm')}
+                    className="px-4 py-2 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    পরবর্তী (নিশ্চিত করুন)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {sheetsStep === 'confirm' && (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-2 text-xs text-amber-950">
+                  <div className="font-bold flex items-center gap-2 text-sm">
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>গুগল শিটে লেখার আগে নিশ্চিত করুন</span>
+                  </div>
+                  <p className="leading-relaxed">
+                    {sheetsTargetMode === 'new'
+                      ? `আপনার Google Drive-এ একটি নতুন ডিজাইন করা স্প্রেডশিট তৈরি করে বর্তমানে ফিল্টার করা ${filtered.length}টি অর্ডার লেখা হবে।`
+                      : `আপনার বিদ্যমান Google Sheet (${targetSpreadsheetId.trim()})-এর Orders${sheetsIncludeSummary ? ', Order Summary' : ''}${sheetsIncludeCourier ? ', Courier Packing' : ''} ট্যাবের পূর্বের তথ্য হালনাগাদ করে ${filtered.length}টি অর্ডার লেখা হবে।`}
+                  </p>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-neutral-200">
+                  <button
+                    type="button"
+                    disabled={sheetsBusy}
+                    onClick={() => setSheetsStep('config')}
+                    className="px-4 py-2 rounded-lg border border-neutral-300 text-xs font-semibold cursor-pointer"
+                  >
+                    পেছনে যান
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sheetsBusy}
+                    onClick={handleConfirmSheetsExport}
+                    className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                  >
+                    {sheetsBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>
+                      {sheetsBusy
+                        ? 'গুগল শিটে লেখা হচ্ছে...'
+                        : 'হ্যাঁ, গুগল শিটে এক্সপোর্ট করুন'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {sheetsStep === 'done' && sheetsSuccessResult && (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 space-y-2 text-xs text-emerald-900">
+                  <div className="font-bold text-sm flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                    <span>
+                      সফলভাবে {sheetsSuccessResult.rowsExported}টি অর্ডার Google Sheets এ এক্সপোর্ট হয়েছে!
+                    </span>
+                  </div>
+                  <p>
+                    রঙিন হেডার, স্ট্যাটাস হাইলাইট, অটো-ফিল্টার, কুরিয়ার ট্যাব ও টোটাল ফর্মুলা স্বয়ংক্রিয়ভাবে যুক্ত করা হয়েছে।
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-neutral-200">
+                  <a
+                    href={sheetsSuccessResult.spreadsheetUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <span>Google Sheet খুলুন</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setSheetsModalOpen(false)}
+                    className="px-4 py-2 rounded-lg border border-neutral-300 text-xs font-semibold cursor-pointer"
+                  >
+                    বন্ধ করুন
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Order Receipt & Notes Modal */}
       {selectedOrder && (
@@ -838,6 +1385,12 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                     ))}
                   </div>
                 )}
+              {selectedOrder.couponCode && (selectedOrder.couponDiscount || 0) > 0 && (
+                <div className="flex justify-between tabular-nums text-fuchsia-700 font-semibold text-xs">
+                  <span>কুপন ({selectedOrder.couponCode}):</span>
+                  <span>-{selectedOrder.couponDiscount?.toLocaleString()}৳</span>
+                </div>
+              )}
               <div className="flex justify-between tabular-nums">
                 <span className="text-neutral-500">ডেলিভারি ({selectedOrder.shippingLabel}):</span>
                 <span>{selectedOrder.shippingFee}৳</span>
@@ -884,7 +1437,7 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                   <button
                     type="button"
                     onClick={() => setConfirmCancelOrder(selectedOrder)}
-                    className="mr-auto px-3.5 py-2 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="mr-auto px-3 py-2 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Ban className="w-3.5 h-3.5" />
                     <span>ডিক্লাইন</span>
@@ -894,18 +1447,14 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                 type="button"
                 disabled={resendingOrderId === selectedOrder.id}
                 onClick={() => handleResendTelegram(selectedOrder.id)}
-                className="px-4 py-2 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="px-3.5 py-2 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 {resendingOrderId === selectedOrder.id ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <Send className="w-3.5 h-3.5" />
                 )}
-                <span>
-                  {resendingOrderId === selectedOrder.id
-                    ? 'পাঠানো হচ্ছে...'
-                    : 'টেলিগ্রাম'}
-                </span>
+                <span>টেলিগ্রাম</span>
               </button>
               <button
                 type="button"
@@ -920,23 +1469,19 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                     setDownloadingVoucherId(null);
                   }
                 }}
-                className="px-4 py-2 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                className="px-3.5 py-2 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
               >
                 {downloadingVoucherId === selectedOrder.id ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <Download className="w-4 h-4" />
                 )}
-                <span>
-                  {downloadingVoucherId === selectedOrder.id
-                    ? 'তৈরি হচ্ছে...'
-                    : 'ভাউচার (PDF)'}
-                </span>
+                <span>ভাউচার (PDF)</span>
               </button>
               <button
                 type="button"
                 onClick={() => window.print()}
-                className="px-4 py-2 rounded-lg border border-neutral-300 hover:bg-neutral-50 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 py-2 rounded-lg border border-neutral-300 hover:bg-neutral-50 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Printer className="w-4 h-4" />
                 <span>প্রিন্ট</span>

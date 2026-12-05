@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Flame,
   Loader2,
   Lock,
   MessageCircle,
@@ -20,6 +21,7 @@ import {
   ShieldCheck,
   ShoppingCart,
   Star,
+  Tag,
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
@@ -820,6 +822,12 @@ export const LandingPageView: React.FC<LandingPageViewProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCouponCode, setAppliedCouponCode] = useState('');
+  const [couponFeedback, setCouponFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
   const [orderSuccessModalOpen, setOrderSuccessModalOpen] = useState(false);
   const [downloadingVoucher, setDownloadingVoucher] = useState(false);
@@ -860,6 +868,9 @@ export const LandingPageView: React.FC<LandingPageViewProps> = ({
     setVoucherDownloaded(false);
     setVoucherError('');
     setFormError('');
+    setCouponInput('');
+    setAppliedCouponCode('');
+    setCouponFeedback(null);
   }, [page.id]);
 
   // Clear overrides if admin live-edits variants in preview
@@ -1031,8 +1042,26 @@ export const LandingPageView: React.FC<LandingPageViewProps> = ({
   );
 
   const combinedRegularTotal = mainRegularTotal + addonRegularTotal;
-  const offerSubtotal = mainOfferSubtotal + addonOfferTotal;
-  const discountTotal = unitSavings * quantity + addonDiscountTotal;
+  const offerSubtotalBeforeCoupon = mainOfferSubtotal + addonOfferTotal;
+  const couponCfg = plugins?.couponCode;
+  const couponDiscount = useMemo(() => {
+    if (!couponCfg?.enabled || !appliedCouponCode) return 0;
+    if (couponCfg.code.trim().toUpperCase() !== appliedCouponCode) return 0;
+    if (offerSubtotalBeforeCoupon < Math.max(0, Number(couponCfg.minOrderAmount) || 0)) {
+      return 0;
+    }
+    if (couponCfg.discountType === 'percent') {
+      const pct = Math.min(100, Math.max(0, Number(couponCfg.discountValue) || 0));
+      return Math.round((offerSubtotalBeforeCoupon * pct) / 100);
+    }
+    return Math.min(
+      offerSubtotalBeforeCoupon,
+      Math.max(0, Math.round(Number(couponCfg.discountValue) || 0))
+    );
+  }, [couponCfg, appliedCouponCode, offerSubtotalBeforeCoupon]);
+
+  const offerSubtotal = Math.max(0, offerSubtotalBeforeCoupon - couponDiscount);
+  const discountTotal = unitSavings * quantity + addonDiscountTotal + couponDiscount;
   const rawShippingFee =
     shippingZone === 'outside' ? page.shippingOutsideFee : page.shippingInsideFee;
   const shippingFee =
@@ -1040,6 +1069,35 @@ export const LandingPageView: React.FC<LandingPageViewProps> = ({
       ? 0
       : rawShippingFee;
   const grandTotal = offerSubtotal + shippingFee;
+
+  const handleApplyCoupon = () => {
+    if (!couponCfg?.enabled) return;
+    const entered = couponInput.trim().toUpperCase();
+    const target = couponCfg.code.trim().toUpperCase();
+    if (!entered) {
+      setCouponFeedback({ type: 'error', text: 'প্রোমো কোড লিখুন।' });
+      return;
+    }
+    if (entered !== target) {
+      setAppliedCouponCode('');
+      setCouponFeedback({ type: 'error', text: 'সঠিক কুপন কোড নয়।' });
+      return;
+    }
+    const minReq = Math.max(0, Number(couponCfg.minOrderAmount) || 0);
+    if (offerSubtotalBeforeCoupon < minReq) {
+      setAppliedCouponCode('');
+      setCouponFeedback({
+        type: 'error',
+        text: `এই কুপনের জন্য কমপক্ষে ${minReq.toLocaleString()}${page.currencySymbol} অর্ডার প্রয়োজন।`,
+      });
+      return;
+    }
+    setAppliedCouponCode(target);
+    setCouponFeedback({
+      type: 'success',
+      text: `কুপন "${target}" যুক্ত হয়েছে!`,
+    });
+  };
 
   const countdownParts = useMemo(() => {
     const hrs = Math.floor(secondsLeft / 3600);
@@ -1163,6 +1221,7 @@ export const LandingPageView: React.FC<LandingPageViewProps> = ({
           variantId: activeVariant.id,
           quantity,
           selectedOfferIds,
+          couponCode: couponDiscount > 0 ? appliedCouponCode : undefined,
           shippingZone,
           paymentMethod,
           bkashTrxId: bkashTrxId.trim(),
@@ -1307,6 +1366,21 @@ export const LandingPageView: React.FC<LandingPageViewProps> = ({
           >
             অ্যাডমিন প্যানেলে ফিরুন
           </button>
+        </div>
+      )}
+
+      {/* Top Promo Announcement Banner Plugin */}
+      {plugins?.promoBanner?.enabled && plugins.promoBanner.text && (
+        <div
+          style={{
+            backgroundColor: plugins.promoBanner.bgColor || '#111827',
+            color: plugins.promoBanner.textColor || '#FFFFFF',
+          }}
+          className="px-4 py-2 text-center text-xs sm:text-sm font-medium border-b border-black/10"
+        >
+          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-center gap-2">
+            <span>{plugins.promoBanner.text}</span>
+          </div>
         </div>
       )}
 
@@ -2108,6 +2182,23 @@ export const LandingPageView: React.FC<LandingPageViewProps> = ({
                   )}
                 </div>
 
+                {/* Low-Stock Urgency Alert Plugin */}
+                {plugins?.urgencyAlerts?.enabled &&
+                  activeVariant &&
+                  activeVariant.stock > 0 &&
+                  activeVariant.stock <=
+                    Math.max(1, plugins.urgencyAlerts.lowStockThreshold || 12) && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 flex items-center gap-2">
+                      <Flame className="w-4 h-4 text-orange-600 shrink-0" />
+                      <span>
+                        {plugins.urgencyAlerts.lowStockLabel.replaceAll(
+                          '{stock}',
+                          String(activeVariant.stock)
+                        )}
+                      </span>
+                    </div>
+                  )}
+
                 <div className="space-y-2.5">
                   {liveVariants.map((variant) => {
                     const isSelected = variant.id === activeVariant?.id;
@@ -2354,7 +2445,18 @@ export const LandingPageView: React.FC<LandingPageViewProps> = ({
 
               {/* Shipping Zone Selector */}
               <div className="space-y-2.5 pt-2 border-t border-neutral-200/70">
-                <h3 className="text-lg sm:text-xl font-bold">{billingCopy.shippingHeading}</h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-lg sm:text-xl font-bold">{billingCopy.shippingHeading}</h3>
+                  {plugins?.promoBanner?.enabled &&
+                    plugins.promoBanner.showFreeShippingProgress &&
+                    page.freeShippingThreshold > 0 && (
+                      <span className="text-xs font-semibold text-emerald-700 tabular-nums">
+                        {offerSubtotal >= page.freeShippingThreshold
+                          ? 'ফ্রি ডেলিভারি আনলক হয়েছে!'
+                          : `আর মাত্র ${(page.freeShippingThreshold - offerSubtotal).toLocaleString()}${page.currencySymbol} যোগ করলে ফ্রি ডেলিভারি`}
+                      </span>
+                    )}
+                </div>
                 <div className="grid grid-cols-2 gap-3">
                   {(
                     [
@@ -2541,6 +2643,65 @@ export const LandingPageView: React.FC<LandingPageViewProps> = ({
                         );
                       })}
 
+                      {/* Checkout Coupon Code Input */}
+                      {couponCfg?.enabled && couponCfg.code.trim() && (
+                        <div className="px-4 py-2.5 space-y-2 bg-neutral-50/70">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold inline-flex items-center gap-1.5 text-neutral-700">
+                              <Tag className="w-3.5 h-3.5" style={{ color: accent }} />
+                              <span>কুপন কোড</span>
+                            </span>
+                            {couponCfg.helperText && (
+                              <span className="text-[11px] text-neutral-500">
+                                {couponCfg.helperText}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              value={couponInput}
+                              onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                              placeholder={`কোড লিখুন (যেমন: ${couponCfg.code})`}
+                              className="flex-1 rounded-lg border border-neutral-300 bg-white px-3 py-1.5 text-xs font-mono-tabular uppercase text-neutral-900"
+                            />
+                            {appliedCouponCode ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAppliedCouponCode('');
+                                  setCouponInput('');
+                                  setCouponFeedback(null);
+                                }}
+                                className="px-3 py-1.5 rounded-lg border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 cursor-pointer"
+                              >
+                                সরান
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={handleApplyCoupon}
+                                style={{ backgroundColor: accent }}
+                                className="px-3.5 py-1.5 rounded-lg text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                              >
+                                অ্যাপ্লাই
+                              </button>
+                            )}
+                          </div>
+                          {couponFeedback && (
+                            <p
+                              className={`text-[11px] font-semibold ${
+                                couponFeedback.type === 'success'
+                                  ? 'text-emerald-700'
+                                  : 'text-red-600'
+                              }`}
+                            >
+                              {couponFeedback.text}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
                       <div className="px-4 py-2 flex justify-between text-sm tabular-nums">
                         <span className={isDark ? 'text-zinc-400' : 'text-neutral-600'}>
                           {billingCopy.rowRegular}
@@ -2551,6 +2712,16 @@ export const LandingPageView: React.FC<LandingPageViewProps> = ({
                           />
                         </span>
                       </div>
+
+                      {couponDiscount > 0 && (
+                        <div className="px-4 py-2 flex justify-between text-sm tabular-nums text-fuchsia-700 font-semibold">
+                          <span>কুপন ছাড় ({appliedCouponCode})</span>
+                          <span>
+                            − {couponDiscount.toLocaleString()}
+                            {page.currencySymbol}
+                          </span>
+                        </div>
+                      )}
 
                       {discountTotal > 0 && (
                         <div className="px-4 py-2 flex justify-between text-sm tabular-nums text-emerald-600 font-medium">
