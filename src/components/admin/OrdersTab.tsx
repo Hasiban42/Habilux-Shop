@@ -713,7 +713,7 @@ export const OrdersTab: React.FC<OrdersTabProps> = ({
                   <th className="py-3 px-4">পণ্য ও পরিমাণ</th>
                   <th className="py-3 px-4 text-right">মোট</th>
                   <th className="py-3 px-4">স্ট্যাটাস</th>
-                  <th className="py-3 px-4">মেসেজ (TG / WA)</th>
+                  <th className="py-3 px-4">টেলিগ্রাম</th>
                   <th className="py-3 px-4 text-right">অ্যাকশন</th>
                 </tr>
               </thead>

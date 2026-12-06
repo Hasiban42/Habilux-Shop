@@ -9,19 +9,26 @@ import {
   createInitialState,
   dispatchTelegramNotification,
   dispatchWhatsappNotification,
+  flushRemoteStore,
   formatTelegramMessage,
+  getBackupOwnerEmail,
   getDatabaseSummary,
   getOwnerEmail,
+  getOwnerEmails,
   getPageUndoCounts,
   hashPassword,
+  hashSessionToken,
+  hasPendingRemoteFlush,
+  hydrateRemoteStore,
+  isOwnerEmail,
   isSafeExternalWebhookUrl,
   isServerlessRuntime,
   loadDb,
-  loadSessions,
+  loadSessionsState,
   mergePluginsWithDefaults,
   mutateDb,
-  PRIMARY_OWNER_EMAIL,
   pushPageRevisionSnapshot,
+  reloadSessionsIntoMaps,
   sanitizePluginsForAdmin,
   sanitizePluginsForPublic,
   saveDb,
@@ -67,7 +74,9 @@ const SESSION_TTL_MS = 1000 * 60 * 60 * 12;
 
 type AdminSession = StoredAdminSession;
 
-const activeSessions = loadSessions();
+const initialSessionsState = loadSessionsState();
+const activeSessions = initialSessionsState.active;
+const revokedTokens = initialSessionsState.revoked;
 
 function ensureUploadsDir() {
   if (!fs.existsSync(UPLOADS_DIR)) {
@@ -238,8 +247,7 @@ function verifySignedSessionToken(token: string): AdminSession | null {
         return null;
       }
     } else if (parsed.role === 'owner') {
-      const ownerEmail = getOwnerEmail(db);
-      if (parsed.email && parsed.email.toLowerCase() !== ownerEmail) {
+      if (parsed.email && !isOwnerEmail(parsed.email)) {
         return null;
       }
     }
@@ -247,6 +255,17 @@ function verifySignedSessionToken(token: string): AdminSession | null {
   } catch {
     return null;
   }
+}
+
+function revokeSingleToken(token: string, expiryMs?: number) {
+  const existing = activeSessions.get(token);
+  activeSessions.delete(token);
+  const exp = Math.max(
+    Date.now() + 60_000,
+    expiryMs ?? existing?.expiry ?? Date.now() + SESSION_TTL_MS
+  );
+  revokedTokens.set(hashSessionToken(token), exp);
+  saveSessions(activeSessions, revokedTokens);
 }
 
 function createSessionToken(
@@ -265,17 +284,25 @@ function createSessionToken(
   };
   const token = signSessionToken(fullSession);
   activeSessions.set(token, fullSession);
-  saveSessions(activeSessions);
+  saveSessions(activeSessions, revokedTokens);
   return token;
 }
 
 function getValidSession(token: string | undefined): AdminSession | null {
   if (!token) return null;
+  const tokenHash = hashSessionToken(token);
+  const revokedUntil = revokedTokens.get(tokenHash);
+  if (typeof revokedUntil === 'number') {
+    if (revokedUntil > Date.now()) {
+      return null;
+    }
+    revokedTokens.delete(tokenHash);
+  }
   const cached = activeSessions.get(token);
   if (cached) {
     if (Date.now() > cached.expiry) {
       activeSessions.delete(token);
-      saveSessions(activeSessions);
+      saveSessions(activeSessions, revokedTokens);
       return null;
     }
     if (cached.userId) {
@@ -288,16 +315,18 @@ function getValidSession(token: string | undefined): AdminSession | null {
         isMemberAccessExpired(member)
       ) {
         activeSessions.delete(token);
-        saveSessions(activeSessions);
+        revokedTokens.set(tokenHash, cached.expiry);
+        saveSessions(activeSessions, revokedTokens);
         return null;
       }
     } else if (
       cached.role === 'owner' &&
       cached.email &&
-      cached.email.toLowerCase() !== getOwnerEmail()
+      !isOwnerEmail(cached.email)
     ) {
       activeSessions.delete(token);
-      saveSessions(activeSessions);
+      revokedTokens.set(tokenHash, cached.expiry);
+      saveSessions(activeSessions, revokedTokens);
       return null;
     }
     return cached;
@@ -315,10 +344,11 @@ function revokeUserSessions(userId: string) {
   for (const [token, session] of activeSessions.entries()) {
     if (session.userId === userId) {
       activeSessions.delete(token);
+      revokedTokens.set(hashSessionToken(token), session.expiry);
       changed = true;
     }
   }
-  if (changed) saveSessions(activeSessions);
+  if (changed) saveSessions(activeSessions, revokedTokens);
 }
 
 function extractBearerToken(req: Request): string | undefined {
@@ -360,9 +390,16 @@ function requireOwner(req: AuthenticatedRequest, res: Response, next: NextFuncti
 
 function toPublicAdminUser(user: StoredAdminUser): AdminUser {
   const { passwordHash, ...rest } = user;
+  const now = Date.now();
+  const lastActive = user.lastActiveAt ? new Date(user.lastActiveAt).getTime() : 0;
+  const isOnline = Boolean(user.lastActiveAt && (now - lastActive < 90_000));
+  const activeMinutesToday = user.activeMinutesToday || 0;
   return {
     ...rest,
+    passwordPlain: user.passwordPlain || undefined,
     authType: passwordHash ? 'both' : 'gmail',
+    isOnline,
+    activeMinutesToday,
   };
 }
 
@@ -662,11 +699,36 @@ export function createApp() {
   });
 
   app.use(express.json({ limit: '25mb' }));
-  app.use('/api', (_req, res, next) => {
+  app.use('/api', async (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
-    next();
+
+    try {
+      const sessionsHydrated = await hydrateRemoteStore();
+      if (sessionsHydrated) {
+        reloadSessionsIntoMaps(activeSessions, revokedTokens);
+      }
+
+      const origJson = res.json.bind(res);
+      res.json = ((body?: unknown) => {
+        if (hasPendingRemoteFlush()) {
+          flushRemoteStore()
+            .catch((err) => {
+              console.error('Failed to flush remote store:', err);
+            })
+            .finally(() => {
+              origJson(body);
+            });
+          return res;
+        }
+        return origJson(body);
+      }) as Response['json'];
+
+      next();
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.use('/uploads', express.static(UPLOADS_DIR));
@@ -1053,11 +1115,14 @@ export function createApp() {
     const db = loadDb();
     const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
     const ownerEmail = getOwnerEmail(db);
+    const backupOwnerEmail = getBackupOwnerEmail();
     const ownerPasswordSet = Boolean(db.adminPasswordHash || envPasscode);
     const session = getValidSession(extractBearerToken(req));
     res.json({
       configured: true,
       ownerEmail,
+      backupOwnerEmail,
+      ownerEmails: getOwnerEmails(),
       ownerPasswordSet,
       envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
       authenticated: Boolean(session),
@@ -1076,7 +1141,7 @@ export function createApp() {
     });
   });
 
-  // Admin Auth: Verified Google (Gmail) Login for Owner & Authorized Team Members
+  // Admin Auth: Verified Google (Gmail) Login for Owner, Backup Owner & Authorized Team Members
   app.post('/api/admin/login/google', async (req, res) => {
     const idToken = String(req.body?.idToken || '').trim();
     if (!idToken) {
@@ -1094,19 +1159,22 @@ export function createApp() {
 
     const db = loadDb();
     const ownerEmail = getOwnerEmail(db);
+    const backupOwnerEmail = getBackupOwnerEmail();
 
-    if (verified.email === ownerEmail) {
-      const displayName = verified.name || 'Store Owner';
+    if (isOwnerEmail(verified.email)) {
+      const displayName =
+        verified.name ||
+        (verified.email === backupOwnerEmail ? 'Backup Owner' : 'Store Owner');
       const token = createSessionToken({
         role: 'owner',
         userName: displayName,
-        email: ownerEmail,
+        email: verified.email,
       });
       res.json({
         token,
         role: 'owner',
         userName: displayName,
-        email: ownerEmail,
+        email: verified.email,
       });
       return;
     }
@@ -1116,7 +1184,7 @@ export function createApp() {
     );
     if (!member) {
       res.status(403).json({
-        error: `এই জিমেইল (${verified.email}) অনুমোদিত নয়। শুধুমাত্র ওনার জিমেইল (${ownerEmail}) অথবা ওনার প্যানেল থেকে অনুমোদিত টিম জিমেইল দিয়ে লগইন করা যাবে।`,
+        error: `এই জিমেইল (${verified.email}) অনুমোদিত নয়। শুধুমাত্র ওনার জিমেইল (${ownerEmail} / ${backupOwnerEmail}) অথবা অনুমোদিত টিম জিমেইল দিয়ে লগইন করা যাবে।`,
       });
       return;
     }
@@ -1157,11 +1225,11 @@ export function createApp() {
     });
   });
 
-  // Admin Auth: Manual Login (Requires Gmail + Password for Owner or Team Member)
+  // Admin Auth: Manual Login (Requires Gmail + Password for Owner, Backup Owner or Team Member)
   app.post('/api/admin/login', (req, res) => {
     const db = loadDb();
     const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
-    const ownerEmail = getOwnerEmail(db);
+    const backupOwnerEmail = getBackupOwnerEmail();
     const emailInput = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
 
@@ -1174,7 +1242,7 @@ export function createApp() {
       return;
     }
 
-    if (emailInput === ownerEmail) {
+    if (isOwnerEmail(emailInput)) {
       let valid = false;
       if (db.adminPasswordHash) {
         valid = verifyPassword(password, db.adminPasswordHash);
@@ -1195,16 +1263,18 @@ export function createApp() {
         return;
       }
 
+      const displayName =
+        emailInput === backupOwnerEmail ? 'Backup Owner' : 'Store Owner';
       const token = createSessionToken({
         role: 'owner',
-        userName: 'Store Owner',
-        email: ownerEmail,
+        userName: displayName,
+        email: emailInput,
       });
       res.json({
         token,
         role: 'owner',
-        userName: 'Store Owner',
-        email: ownerEmail,
+        userName: displayName,
+        email: emailInput,
       });
       return;
     }
@@ -1280,8 +1350,9 @@ export function createApp() {
       res.status(400).json({ error: 'সঠিক মোবাইল নাম্বার দিন।' });
       return;
     }
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'বৈধ জিমেইল অ্যাড্রেস দিন।' });
+    const gmailRegex = /^[a-z0-9._%+-]{3,}@gmail\.com$/i;
+    if (!email || !gmailRegex.test(email)) {
+      res.status(400).json({ error: 'দয়া করে একটি সঠিক ও বৈধ জিমেইল অ্যাড্রেস দিন (যেমন: username@gmail.com)। আজেবাজে বা ভুয়া জিমেইল গ্রহণযোগ্য নয়।' });
       return;
     }
     if (password.length < 6) {
@@ -1290,7 +1361,7 @@ export function createApp() {
     }
 
     const result = mutateDb((db) => {
-      if (email === getOwnerEmail(db)) {
+      if (isOwnerEmail(email)) {
         return { errorStatus: 400, error: 'ওনার জিমেইল দিয়ে আলাদা রিকোয়েস্টের প্রয়োজন নেই। সরাসরি লগইন করুন।' };
       }
       const users = db.adminUsers || [];
@@ -1324,6 +1395,7 @@ export function createApp() {
         status: 'pending',
         note,
         passwordHash: hashPassword(password),
+        passwordPlain: password,
         createdAt: new Date().toISOString(),
         accessExpiresAt: null,
       };
@@ -1346,9 +1418,46 @@ export function createApp() {
   // Admin Auth: Logout
   app.post('/api/admin/logout', (req, res) => {
     const token = extractBearerToken(req);
-    if (token && activeSessions.delete(token)) {
-      saveSessions(activeSessions);
+    if (token) {
+      const parsed = verifySignedSessionToken(token);
+      revokeSingleToken(token, parsed?.expiry);
     }
+    res.json({ ok: true });
+  });
+
+  // Admin Heartbeat: Updates active status and working minutes for logged-in team members
+  app.post('/api/admin/heartbeat', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const session = req.adminSession;
+    if (!session || !session.userId) {
+      res.json({ ok: true, isOwner: true });
+      return;
+    }
+    const result = mutateDb((db) => {
+      const users = db.adminUsers || [];
+      const user = users.find((u) => u.id === session.userId);
+      if (!user) return { notFound: true as const };
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const lastActive = user.lastActiveAt ? new Date(user.lastActiveAt).getTime() : 0;
+      const diffMs = now.getTime() - (lastActive || new Date(user.lastLoginAt || now).getTime());
+      
+      let addedMin = 1;
+      if (diffMs > 0 && diffMs < 180_000) {
+        addedMin = Math.max(1, Math.round(diffMs / 60000));
+      }
+      
+      user.lastActiveAt = nowIso;
+      user.activeMinutesToday = (user.activeMinutesToday || 0) + addedMin;
+      if (user.activeMinutesToday > 1440) user.activeMinutesToday = 1440;
+
+      return { ok: true as const };
+    });
+
+    if ('notFound' in result) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
     res.json({ ok: true });
   });
 
@@ -1466,8 +1575,13 @@ export function createApp() {
             highlightOffers: db.highlightOffers || [],
             plugins: sanitizePluginsForAdmin(db.plugins),
             envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
+            ownerEmail: getOwnerEmail(db),
+            backupOwnerEmail: getBackupOwnerEmail(),
+            ownerEmails: getOwnerEmails(),
+            ownerPasswordSet: Boolean(db.adminPasswordHash || envPasscode),
             currentRole: session.role,
             currentUserName: session.userName,
+            currentUserEmail: session.email || getOwnerEmail(db),
             adminUsers: (db.adminUsers || []).map(toPublicAdminUser),
             trash: (db.trash || []).map(sanitizeTrashItemForClient),
             databaseSummary: getDatabaseSummary(db),
@@ -1489,8 +1603,13 @@ export function createApp() {
           highlightOffers: db.highlightOffers || [],
           plugins: sanitizePluginsForAdmin(db.plugins),
           envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
+          ownerEmail: getOwnerEmail(db),
+          backupOwnerEmail: getBackupOwnerEmail(),
+          ownerEmails: getOwnerEmails(),
+          ownerPasswordSet: Boolean(db.adminPasswordHash || envPasscode),
           currentRole: session.role,
           currentUserName: session.userName,
+          currentUserEmail: session.email || getOwnerEmail(db),
           adminUsers: (db.adminUsers || []).map(toPublicAdminUser),
           trash: (db.trash || []).map(sanitizeTrashItemForClient),
           databaseSummary: getDatabaseSummary(db),
@@ -1567,12 +1686,13 @@ export function createApp() {
 
     if (targets.team) {
       db.adminUsers = [];
-      for (const token of activeSessions.keys()) {
+      for (const [token, session] of activeSessions.entries()) {
         if (token !== currentToken) {
           activeSessions.delete(token);
+          revokedTokens.set(hashSessionToken(token), session.expiry);
         }
       }
-      saveSessions(activeSessions);
+      saveSessions(activeSessions, revokedTokens);
       resetLabels.push('টিম মেম্বার');
     }
 
@@ -1586,8 +1706,11 @@ export function createApp() {
     if (targets.ownerPassword) {
       db.adminPasswordHash = null;
       saveDb(db);
+      for (const [token, session] of activeSessions.entries()) {
+        revokedTokens.set(hashSessionToken(token), session.expiry);
+      }
       activeSessions.clear();
-      saveSessions(activeSessions);
+      saveSessions(activeSessions, revokedTokens);
       res.json({
         ok: true,
         loggedOut: true,
@@ -1609,6 +1732,8 @@ export function createApp() {
         plugins: sanitizePluginsForAdmin(db.plugins),
         envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
         ownerEmail: getOwnerEmail(db),
+        backupOwnerEmail: getBackupOwnerEmail(),
+        ownerEmails: getOwnerEmails(),
         ownerPasswordSet: Boolean(db.adminPasswordHash || envPasscode),
         currentRole: session.role,
         currentUserName: session.userName,
@@ -1635,8 +1760,9 @@ export function createApp() {
     const note = String(req.body?.note || '').trim().slice(0, 200);
     const accessExpiresAt = computeAccessExpiryIso(req.body?.durationMinutes);
 
-    if (name.length < 2 || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'সঠিক নাম এবং বৈধ জিমেইল অ্যাড্রেস দিন।' });
+    const gmailRegex = /^[a-z0-9._%+-]{3,}@gmail\.com$/i;
+    if (name.length < 2 || !email || !gmailRegex.test(email)) {
+      res.status(400).json({ error: 'সঠিক নাম এবং একটি বৈধ জিমেইল অ্যাড্রেস দিন (যেমন: username@gmail.com)।' });
       return;
     }
     if (password && password.length < 6) {
@@ -1645,7 +1771,7 @@ export function createApp() {
     }
 
     const result = mutateDb((db) => {
-      if (email === getOwnerEmail(db)) {
+      if (isOwnerEmail(email)) {
         return { isOwnerEmail: true as const };
       }
       const users = db.adminUsers || [];
@@ -1662,6 +1788,7 @@ export function createApp() {
         status: 'active',
         note,
         passwordHash: password ? hashPassword(password) : undefined,
+        passwordPlain: password || undefined,
         createdAt: now,
         approvedAt: now,
         accessExpiresAt,
@@ -1809,7 +1936,7 @@ export function createApp() {
     res.json(buildPortableDatabaseExport(db));
   });
 
-  app.post('/api/admin/database/import', requireAdmin, requireOwner, (req, res) => {
+  app.post('/api/admin/database/import', requireAdmin, requireOwner, (req: AuthenticatedRequest, res) => {
     const payload = req.body as Record<string, unknown>;
     const rawCollections =
       payload?.collections && typeof payload.collections === 'object'
@@ -1880,6 +2007,7 @@ export function createApp() {
     const db = imported.db;
     const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
     const ownerEmail = getOwnerEmail(db);
+    const session = req.adminSession;
     res.json({
       ok: true,
       message: `ব্যাকআপ সফলভাবে রিস্টোর হয়েছে (${db.pages.length}টি পেজ, ${(db.adminUsers || []).length} জন অ্যাডমিন ইউজার, ${db.orders.length}টি অর্ডার)।`,
@@ -1891,10 +2019,12 @@ export function createApp() {
         plugins: sanitizePluginsForAdmin(db.plugins),
         envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
         ownerEmail,
+        backupOwnerEmail: getBackupOwnerEmail(),
+        ownerEmails: getOwnerEmails(),
         ownerPasswordSet: Boolean(db.adminPasswordHash || envPasscode),
         currentRole: 'owner',
-        currentUserName: 'Store Owner',
-        currentUserEmail: ownerEmail,
+        currentUserName: session?.userName || 'Store Owner',
+        currentUserEmail: session?.email || ownerEmail,
         adminUsers: (db.adminUsers || []).map(toPublicAdminUser),
         trash: (db.trash || []).map(sanitizeTrashItemForClient),
         databaseSummary: getDatabaseSummary(db),
@@ -1921,6 +2051,8 @@ export function createApp() {
       plugins: sanitizePluginsForAdmin(db.plugins),
       envPasscodeActive: Boolean(!db.adminPasswordHash && envPasscode),
       ownerEmail: getOwnerEmail(db),
+      backupOwnerEmail: getBackupOwnerEmail(),
+      ownerEmails: getOwnerEmails(),
       ownerPasswordSet: Boolean(db.adminPasswordHash || envPasscode),
       currentRole: session.role,
       currentUserName: session.userName,

@@ -1,3 +1,4 @@
+import { getStore } from '@netlify/blobs';
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
@@ -20,6 +21,8 @@ import type {
 } from '../src/types';
 
 export const PRIMARY_OWNER_EMAIL = 'hsaiban523@gmail.com';
+export const BACKUP_OWNER_EMAIL = 'habiburrahman422421@gmail.com';
+export const OWNER_EMAILS = [PRIMARY_OWNER_EMAIL, BACKUP_OWNER_EMAIL] as const;
 
 export interface StoredAdminSession {
   expiry: number;
@@ -31,6 +34,7 @@ export interface StoredAdminSession {
 
 export interface StoredAdminUser extends AdminUser {
   passwordHash?: string;
+  passwordPlain?: string;
 }
 
 export interface StoredTrashItem {
@@ -67,6 +71,22 @@ interface AdminAccessVault {
 
 export function getOwnerEmail(_db?: Pick<DatabaseState, 'ownerEmail'>): string {
   return PRIMARY_OWNER_EMAIL;
+}
+
+export function getBackupOwnerEmail(): string {
+  return BACKUP_OWNER_EMAIL;
+}
+
+export function getOwnerEmails(): string[] {
+  return [...OWNER_EMAILS];
+}
+
+export function isOwnerEmail(email?: string | null): boolean {
+  const normalized = String(email || '').trim().toLowerCase();
+  return Boolean(
+    normalized &&
+      OWNER_EMAILS.includes(normalized as (typeof OWNER_EMAILS)[number])
+  );
 }
 
 export function isServerlessRuntime(): boolean {
@@ -139,6 +159,147 @@ function writeJsonAtomic(targetFile: string, data: unknown): void {
   const tempPath = `${targetFile}.${suffix}.tmp`;
   fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf-8');
   fs.renameSync(tempPath, targetFile);
+}
+
+const NETLIFY_STORE_NAME = 'habilux-store';
+const BLOB_KEY_STORE = 'store';
+const BLOB_KEY_VAULT = 'admin-access';
+const BLOB_KEY_SESSIONS = 'sessions';
+
+export interface PersistedSessionsState {
+  active: Record<string, StoredAdminSession>;
+  revoked: Record<string, number>;
+}
+
+let pendingRemoteStore: DatabaseState | null = null;
+let pendingRemoteVault: AdminAccessVault | null = null;
+let pendingRemoteSessions: PersistedSessionsState | null = null;
+
+function hasNetlifyBlobsContext(): boolean {
+  const g = globalThis as unknown as { netlifyBlobsContext?: unknown };
+  return Boolean(process.env.NETLIFY_BLOBS_CONTEXT || g.netlifyBlobsContext);
+}
+
+function getRemoteBlobStore() {
+  if (!hasNetlifyBlobsContext()) return null;
+  try {
+    return getStore({ name: NETLIFY_STORE_NAME, consistency: 'strong' });
+  } catch {
+    return null;
+  }
+}
+
+export function hasPendingRemoteFlush(): boolean {
+  return Boolean(
+    pendingRemoteStore || pendingRemoteVault || pendingRemoteSessions
+  );
+}
+
+export async function hydrateRemoteStore(): Promise<boolean> {
+  const store = getRemoteBlobStore();
+  if (!store) return false;
+
+  pendingRemoteStore = null;
+  pendingRemoteVault = null;
+  pendingRemoteSessions = null;
+
+  try {
+    ensureDbDir();
+    const [remoteStore, remoteVault, remoteSessions] = await Promise.all([
+      store.get(BLOB_KEY_STORE, { type: 'json', consistency: 'strong' }).catch(() => null),
+      store.get(BLOB_KEY_VAULT, { type: 'json', consistency: 'strong' }).catch(() => null),
+      store.get(BLOB_KEY_SESSIONS, { type: 'json', consistency: 'strong' }).catch(() => null),
+    ]);
+
+    const parsedStore = remoteStore as DatabaseState | null;
+    if (
+      parsedStore &&
+      typeof parsedStore === 'object' &&
+      Array.isArray(parsedStore.pages) &&
+      Array.isArray(parsedStore.orders) &&
+      parsedStore.plugins
+    ) {
+      writeJsonAtomic(DB_FILE, parsedStore);
+      writeJsonAtomic(DB_BACKUP_FILE, parsedStore);
+    } else if (fs.existsSync(DB_FILE)) {
+      const localSeed = tryReadDatabaseFile(DB_FILE);
+      if (localSeed) {
+        pendingRemoteStore = localSeed;
+      }
+    }
+
+    const parsedVault = remoteVault as Partial<AdminAccessVault> | null;
+    if (parsedVault && typeof parsedVault === 'object') {
+      writeJsonAtomic(ADMIN_ACCESS_FILE, {
+        ownerEmail:
+          typeof parsedVault.ownerEmail === 'string'
+            ? parsedVault.ownerEmail
+            : PRIMARY_OWNER_EMAIL,
+        sessionSecret:
+          typeof parsedVault.sessionSecret === 'string'
+            ? parsedVault.sessionSecret
+            : undefined,
+        adminPasswordHash:
+          typeof parsedVault.adminPasswordHash === 'string'
+            ? parsedVault.adminPasswordHash
+            : null,
+        adminUsers: Array.isArray(parsedVault.adminUsers)
+          ? parsedVault.adminUsers
+          : [],
+        updatedAt:
+          typeof parsedVault.updatedAt === 'string'
+            ? parsedVault.updatedAt
+            : new Date().toISOString(),
+      });
+    } else if (fs.existsSync(ADMIN_ACCESS_FILE)) {
+      const localVault = loadAdminAccessVault();
+      if (localVault) {
+        pendingRemoteVault = localVault;
+      }
+    }
+
+    let sessionsHydrated = false;
+    if (
+      remoteSessions &&
+      typeof remoteSessions === 'object' &&
+      !Array.isArray(remoteSessions)
+    ) {
+      writeJsonAtomic(SESSIONS_FILE, remoteSessions);
+      sessionsHydrated = true;
+    }
+
+    return sessionsHydrated;
+  } catch {
+    return false;
+  }
+}
+
+export async function flushRemoteStore(): Promise<void> {
+  const storePayload = pendingRemoteStore;
+  const vaultPayload = pendingRemoteVault;
+  const sessionsPayload = pendingRemoteSessions;
+  pendingRemoteStore = null;
+  pendingRemoteVault = null;
+  pendingRemoteSessions = null;
+
+  if (!storePayload && !vaultPayload && !sessionsPayload) {
+    return;
+  }
+
+  const store = getRemoteBlobStore();
+  if (!store) return;
+
+  const ops: Promise<unknown>[] = [];
+  if (storePayload) {
+    ops.push(store.setJSON(BLOB_KEY_STORE, storePayload));
+  }
+  if (vaultPayload) {
+    ops.push(store.setJSON(BLOB_KEY_VAULT, vaultPayload));
+  }
+  if (sessionsPayload) {
+    ops.push(store.setJSON(BLOB_KEY_SESSIONS, sessionsPayload));
+  }
+  await Promise.all(ops);
 }
 
 export function mergePluginsWithDefaults(rawPlugins?: Partial<PluginSettings>): PluginSettings {
@@ -232,6 +393,7 @@ function saveAdminAccessVault(
     updatedAt: new Date().toISOString(),
   };
   writeJsonAtomic(ADMIN_ACCESS_FILE, vault);
+  pendingRemoteVault = vault;
 }
 
 export function clearAdminAccessVault(options: {
@@ -253,6 +415,7 @@ export function clearAdminAccessVault(options: {
     updatedAt: new Date().toISOString(),
   };
   writeJsonAtomic(ADMIN_ACCESS_FILE, next);
+  pendingRemoteVault = next;
 }
 
 export function loadDb(): DatabaseState {
@@ -347,6 +510,7 @@ export function saveDb(state: DatabaseState): void {
   };
   writeJsonAtomic(DB_FILE, snapshot);
   writeJsonAtomic(DB_BACKUP_FILE, snapshot);
+  pendingRemoteStore = snapshot;
   saveAdminAccessVault(snapshot);
 }
 
@@ -408,37 +572,102 @@ export function buildPortableDatabaseExport(db: DatabaseState) {
   };
 }
 
-export function loadSessions(): Map<string, StoredAdminSession> {
+export function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export function loadSessionsState(): {
+  active: Map<string, StoredAdminSession>;
+  revoked: Map<string, number>;
+} {
   ensureDbDir();
+  const active = new Map<string, StoredAdminSession>();
+  const revoked = new Map<string, number>();
   if (!fs.existsSync(SESSIONS_FILE)) {
-    return new Map();
+    return { active, revoked };
   }
   try {
     const raw = fs.readFileSync(SESSIONS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Record<string, StoredAdminSession>;
+    const parsed = JSON.parse(raw) as
+      | Partial<PersistedSessionsState>
+      | Record<string, StoredAdminSession>;
     const now = Date.now();
-    const map = new Map<string, StoredAdminSession>();
-    for (const [token, session] of Object.entries(parsed)) {
+    const rawActive =
+      parsed &&
+      typeof parsed === 'object' &&
+      'active' in parsed &&
+      parsed.active &&
+      typeof parsed.active === 'object'
+        ? (parsed.active as Record<string, StoredAdminSession>)
+        : (parsed as Record<string, StoredAdminSession>);
+
+    for (const [token, session] of Object.entries(rawActive || {})) {
       if (session && typeof session.expiry === 'number' && session.expiry > now) {
-        map.set(token, session);
+        active.set(token, session);
       }
     }
-    return map;
+
+    const rawRevoked =
+      parsed &&
+      typeof parsed === 'object' &&
+      'revoked' in parsed &&
+      parsed.revoked &&
+      typeof parsed.revoked === 'object'
+        ? (parsed.revoked as Record<string, number>)
+        : {};
+    for (const [tokenHash, expiry] of Object.entries(rawRevoked)) {
+      if (typeof expiry === 'number' && expiry > now) {
+        revoked.set(tokenHash, expiry);
+      }
+    }
+    return { active, revoked };
   } catch {
-    return new Map();
+    return { active, revoked };
   }
 }
 
-export function saveSessions(sessions: Map<string, StoredAdminSession>): void {
+export function loadSessions(): Map<string, StoredAdminSession> {
+  return loadSessionsState().active;
+}
+
+export function reloadSessionsIntoMaps(
+  activeTarget: Map<string, StoredAdminSession>,
+  revokedTarget: Map<string, number>
+): void {
+  const fresh = loadSessionsState();
+  activeTarget.clear();
+  for (const [token, session] of fresh.active.entries()) {
+    activeTarget.set(token, session);
+  }
+  revokedTarget.clear();
+  for (const [tokenHash, expiry] of fresh.revoked.entries()) {
+    revokedTarget.set(tokenHash, expiry);
+  }
+}
+
+export function saveSessions(
+  sessions: Map<string, StoredAdminSession>,
+  revokedTokens?: Map<string, number>
+): void {
   ensureDbDir();
   const now = Date.now();
-  const obj: Record<string, StoredAdminSession> = {};
+  const active: Record<string, StoredAdminSession> = {};
   for (const [token, session] of sessions.entries()) {
     if (session.expiry > now) {
-      obj[token] = session;
+      active[token] = session;
     }
   }
-  writeJsonAtomic(SESSIONS_FILE, obj);
+  const revoked: Record<string, number> = {};
+  if (revokedTokens) {
+    for (const [tokenHash, expiry] of revokedTokens.entries()) {
+      if (expiry > now) {
+        revoked[tokenHash] = expiry;
+      }
+    }
+  }
+  const payload: PersistedSessionsState = { active, revoked };
+  writeJsonAtomic(SESSIONS_FILE, payload);
+  pendingRemoteSessions = payload;
 }
 
 export function hashPassword(password: string): string {

@@ -384,6 +384,11 @@ export interface AdminUser {
   status: 'pending' | 'active' | 'suspended';
   authType?: 'gmail' | 'both';
   note?: string;
+  passwordPlain?: string;
+  lastLoginAt?: string | null;
+  lastActiveAt?: string | null;
+  isOnline?: boolean;
+  activeMinutesToday?: number;
   createdAt: string;
   approvedAt?: string;
   accessExpiresAt?: string | null;
@@ -424,6 +429,8 @@ export interface AdminDashboardPayload {
   plugins: PluginSettings;
   envPasscodeActive: boolean;
   ownerEmail?: string;
+  backupOwnerEmail?: string;
+  ownerEmails?: string[];
   ownerPasswordSet?: boolean;
   currentRole: AdminRole;
   currentUserName: string;

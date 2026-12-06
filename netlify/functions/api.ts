@@ -1,3 +1,4 @@
+import { connectLambda } from '@netlify/blobs';
 import serverless from 'serverless-http';
 import { createApp } from '../../server/app';
 
@@ -9,6 +10,8 @@ const expressHandler = serverless(app, {
 interface NetlifyEvent {
   path?: string;
   rawPath?: string;
+  blobs?: string;
+  headers?: Record<string, string>;
   [key: string]: unknown;
 }
 
@@ -30,6 +33,14 @@ export const handler = async (
   event: NetlifyEvent,
   context: Record<string, unknown>
 ) => {
+  try {
+    if (event && typeof event === 'object' && event.blobs) {
+      connectLambda(event as unknown as Parameters<typeof connectLambda>[0]);
+    }
+  } catch {
+    // Fallback cleanly to local/tmp storage if Blobs context is unavailable
+  }
+
   const normalizedEvent: NetlifyEvent = { ...event };
   if (typeof normalizedEvent.path === 'string') {
     normalizedEvent.path = normalizeEventPath(normalizedEvent.path);

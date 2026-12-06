@@ -344,50 +344,7 @@
     }
   },
   "adminUsers": [],
-  "trash": [
-    {
-      "id": "trash-d09eee8a",
-      "type": "team-user",
-      "title": "Smoke Member One",
-      "subtitle": "smoke-member-1@gmail.com · order-manager",
-      "deletedAt": "2026-12-05T12:36:20.325Z",
-      "deletedBy": "Store Owner",
-      "payload": {
-        "id": "adm-cfcdeec1",
-        "name": "Smoke Member One",
-        "phone": "01712345678",
-        "email": "smoke-member-1@gmail.com",
-        "role": "order-manager",
-        "status": "active",
-        "note": "Order processing",
-        "passwordHash": "dd6650ced4dac619697f0ab899ba03cf:6514bccbe0c17a831166bd6402b3085984c2ef6ebce9564346a101d30c9201d62c57056487d8f078c9e095e13a0d645d642d970274706e61c1986ba35c1eab92",
-        "createdAt": "2026-12-05T12:36:19.947Z",
-        "accessExpiresAt": "2026-12-05T12:36:15.229Z",
-        "approvedAt": "2026-12-05T12:36:20.156Z"
-      }
-    },
-    {
-      "id": "trash-3b93b550",
-      "type": "team-user",
-      "title": "Smoke Member One",
-      "subtitle": "smoke-member-1@gmail.com · order-manager",
-      "deletedAt": "2026-12-05T12:36:19.852Z",
-      "deletedBy": "Store Owner",
-      "payload": {
-        "id": "adm-2321e11d",
-        "name": "Smoke Member One",
-        "phone": "01712345678",
-        "email": "smoke-member-1@gmail.com",
-        "role": "order-manager",
-        "status": "active",
-        "note": "Order processing",
-        "passwordHash": "92e9fd04cd08a3c7fd449c4bb046b25e:751c171d6bd29eacbbc82a3e9cbe8d9203fdaa63da687c1f2e5a2174e91a66d948d4a795fc83871958f56b9293fce068b36a90958bc8d8f7401d02272f0f8738",
-        "createdAt": "2026-12-05T12:35:26.204Z",
-        "accessExpiresAt": "2026-12-05T12:36:27.295Z",
-        "approvedAt": "2026-12-05T12:35:26.921Z"
-      }
-    }
-  ],
+  "trash": [],
   "lastSavedAt": "2026-12-05T12:36:20.325Z",
   "highlightOffers": [],
   "pageHistory": {},

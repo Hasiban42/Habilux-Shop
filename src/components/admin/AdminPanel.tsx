@@ -176,6 +176,7 @@ interface AuthStatus {
   loading: boolean;
   configured: boolean;
   ownerEmail: string;
+  backupOwnerEmail: string;
   ownerPasswordSet: boolean;
   envPasscodeActive: boolean;
   authenticated: boolean;
@@ -198,6 +199,7 @@ export const AdminPanel: React.FC = () => {
     loading: true,
     configured: true,
     ownerEmail: 'hsaiban523@gmail.com',
+    backupOwnerEmail: 'habiburrahman422421@gmail.com',
     ownerPasswordSet: false,
     envPasscodeActive: false,
     authenticated: false,
@@ -390,6 +392,7 @@ export const AdminPanel: React.FC = () => {
         loading: false,
         configured: Boolean(data.configured ?? true),
         ownerEmail: data.ownerEmail || 'hsaiban523@gmail.com',
+        backupOwnerEmail: data.backupOwnerEmail || 'habiburrahman422421@gmail.com',
         ownerPasswordSet: Boolean(data.ownerPasswordSet),
         envPasscodeActive: Boolean(data.envPasscodeActive),
         authenticated: Boolean(data.authenticated),
@@ -490,6 +493,17 @@ export const AdminPanel: React.FC = () => {
       loadDashboard(authToken);
     }
   }, [authToken, authStatus.authenticated, loadDashboard]);
+
+  useEffect(() => {
+    if (!authToken || !authStatus.authenticated) return;
+    const interval = setInterval(() => {
+      fetch('/api/admin/heartbeat', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      }).catch(() => {});
+    }, 30000);
+    return () => clearInterval(interval);
+  }, [authToken, authStatus.authenticated]);
 
   const handleGoogleAdminLogin = async () => {
     setAuthError('');
@@ -1099,7 +1113,8 @@ export const AdminPanel: React.FC = () => {
       role?: AdminUser['role'];
       durationMinutes?: number | null;
       unlimited?: boolean;
-    }
+    },
+    successText?: string
   ) => {
     setActionBusy(true);
     setTeamMessage(null);
@@ -1120,16 +1135,29 @@ export const AdminPanel: React.FC = () => {
         });
         return;
       }
+      const updatedUser = data.user as AdminUser;
       setDashboard((prev) =>
         prev
           ? {
               ...prev,
               adminUsers: (prev.adminUsers || []).map((u) =>
-                u.id === id ? (data.user as AdminUser) : u
+                u.id === id ? updatedUser : u
               ),
             }
           : prev
       );
+      setTeamMessage({
+        type: 'success',
+        text:
+          successText ||
+          (patch.status === 'suspended'
+            ? `“${updatedUser.name}”-এর অ্যাক্সেস সাময়িকভাবে বন্ধ করা হয়েছে।`
+            : patch.status === 'active' && !('durationMinutes' in patch)
+              ? `“${updatedUser.name}”-এর অ্যাক্সেস চালু করা হয়েছে।`
+              : 'durationMinutes' in patch || patch.unlimited
+                ? `“${updatedUser.name}”-এর অ্যাক্সেস মেয়াদ সেভ হয়েছে।`
+                : `“${updatedUser.name}”-এর রোল (${updatedUser.role}) আপডেট ও সেভ হয়েছে।`),
+      });
       if (authToken) {
         void loadDashboard(authToken, true);
       }
@@ -2792,10 +2820,13 @@ export const AdminPanel: React.FC = () => {
                         </span>
                       </div>
 
-                      <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-                        <span className="text-emerald-900 font-semibold truncate">
-                          ওনার জিমেইল: {dashboard.ownerEmail || authStatus.ownerEmail}
-                        </span>
+                      <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3.5 py-2.5 space-y-1 text-xs">
+                        <div className="text-emerald-900 font-semibold truncate">
+                          প্রাইমারি ওনার: {dashboard.ownerEmail || authStatus.ownerEmail}
+                        </div>
+                        <div className="text-emerald-800 font-medium truncate">
+                          ব্যাকআপ ওনার: {dashboard.backupOwnerEmail || authStatus.backupOwnerEmail}
+                        </div>
                       </div>
 
                       <div className="rounded-xl bg-neutral-50 border border-neutral-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
@@ -3177,12 +3208,16 @@ export const AdminPanel: React.FC = () => {
                                             });
                                             return;
                                           }
-                                          void handleUpdateTeamUser(reqUser.id, {
-                                            status: 'active',
-                                            role: pickedRole,
-                                            durationMinutes: mins,
-                                            unlimited: mins === null,
-                                          });
+                                          void handleUpdateTeamUser(
+                                            reqUser.id,
+                                            {
+                                              status: 'active',
+                                              role: pickedRole,
+                                              durationMinutes: mins,
+                                              unlimited: mins === null,
+                                            },
+                                            `“${reqUser.name}”-কে ${pickedRole === 'admin' ? 'Admin' : pickedRole === 'order-manager' ? 'Order Manager' : 'Co-Admin'} হিসেবে এক্সেপ্ট করা হয়েছে!`
+                                          );
                                         }}
                                         className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1 disabled:opacity-60 cursor-pointer"
                                       >
